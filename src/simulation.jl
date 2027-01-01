@@ -1016,12 +1016,7 @@ created are dropped and the error is rethrown.
 """
 function _prepare_run_output!(simulation::Simulation)
     state_plan = _check_simulation_output(simulation)
-    # Schedule-only diagnostics live under the state output path and share
-    # its history. Replacing an unrelated state series starts them over too.
-    replacing_history = state_plan !== nothing && state_plan.checkpoint === nothing &&
-                        !isempty(state_plan.stale)
-    resume_diagnostics = !(replacing_history &&
-                           simulation.run_options.diagnostics isa AbstractSchedule)
+    resume_diagnostics = _resume_energy_history(simulation, state_plan)
     _check_simulation_diagnostics(simulation; resume=resume_diagnostics)
     _check_particle_output(simulation)
     _create_output_directories(simulation)

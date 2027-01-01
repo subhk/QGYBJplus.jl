@@ -87,17 +87,21 @@ plan_transforms!(G::RuntimeGeometry) =
     Plans(G.architecture, G.nz, G.nx, G.ny, Complex{eltype(G.base)})
 
 """
-Error unless `array` has the size and element type of the plans: a plan given
-an array of another element type would transform a converted copy and leave
-the array itself unchanged.
+Validate both shapes before copying. The destination must have the plan's
+element type because the in-place transform runs on that array.
 """
-function _check_transform_size(P::Plans{F, B, T}, array) where {F, B, T}
-    size(array) == P.size || throw(DimensionMismatch(
-        "transform plans are for size $(P.size); got an array of size $(size(array))"))
-    eltype(array) === T || throw(ArgumentError(
-        "transform plans are for $T arrays; got $(eltype(array)). Build plans " *
+function _prepare_transform!(dst, src, P::Plans{F, B, T}) where {F, B, T}
+    size(dst) == P.size || throw(DimensionMismatch(
+        "transform plans are for size $(P.size); got a destination of size $(size(dst))"))
+    eltype(dst) === T || throw(ArgumentError(
+        "transform plans are for $T arrays; got $(eltype(dst)). Build plans " *
         "in the fields' precision (plan_transforms! uses the grid's)."))
-    return nothing
+    if dst !== src
+        size(src) == P.size || throw(DimensionMismatch(
+            "transform plans are for size $(P.size); got a source of size $(size(src))"))
+        copyto!(dst, src)
+    end
+    return dst
 end
 
 """Error unless `src` fills `dst`: a smaller one would leave stale values in it."""
@@ -115,9 +119,7 @@ Compute the horizontal forward FFT (complex-to-complex) of `src` for every
 z-level and store it in `dst`. `dst` may be `src`.
 """
 function fft_forward!(dst, src, P::Plans)
-    _check_transform_size(P, dst)
-    _check_transform_source(dst, src)
-    dst === src || copyto!(dst, src)
+    _prepare_transform!(dst, src, P)
     P.forward * dst
     return dst
 end
@@ -135,9 +137,7 @@ Compute the normalized horizontal inverse FFT of `src` for every z-level and
 store it in `dst`. `dst` may be `src`.
 """
 function fft_backward!(dst, src, P::Plans)
-    _check_transform_size(P, dst)
-    _check_transform_source(dst, src)
-    dst === src || copyto!(dst, src)
+    _prepare_transform!(dst, src, P)
     P.backward * dst
     return dst
 end

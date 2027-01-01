@@ -174,6 +174,35 @@ end
     @test_throws ArgumentError SurfaceWave(0.1, 0.3, :invalid)
 end
 
+@testset "Initial fields must fit the model's Fourier precision" begin
+    grid = RectilinearGrid(Float32; size=(4, 4, 2), extent=(2π, 2π, 2))
+    model = QGYBJModel(; grid, flow=FixedFlow(), coriolis=1, stratification=1,
+                       verbose=false)
+    try
+        set!(model; ψ=(x, y, z) -> cos(x))
+        psi, q, B = copy(model.fields.psi), copy(model.fields.q), copy(model.fields.B)
+        large = zeros(ComplexF64, size(psi))
+        large[1, 2, 1] = 1e40
+        spectrum = FieldArray(large; space=:spectral)
+        @test_throws ArgumentError set!(model; ψ=spectrum, pv_method=:none)
+        @test_throws ArgumentError set!(model; ζ=spectrum)
+        @test_throws ArgumentError set!(model; ψ=(x,y,z) -> sin(y), B=spectrum)
+        @test_throws ArgumentError set!(model; ψ=(x,y,z) -> sin(y),
+            waves=SurfaceWave(amplitude=1e40, scale=1))
+        @test_throws ArgumentError set_mean_flow!(model; method=:random, amplitude=1e40,
+                                                  verbose=false)
+        @test_throws ArgumentError set_wave_packet!(model; amplitude=1e40,
+                                                   kx=1, ky=0, sigma_k=1)
+        # Each physical value fits Float32, but its unnormalized FFT overflows.
+        @test_throws ArgumentError set!(model; ψ=fill(1f38, size(psi)))
+        @test model.fields.psi == psi
+        @test model.fields.q == q
+        @test model.fields.B == B
+    finally
+        finalize_model!(model)
+    end
+end
+
 @testset "A wave packet nearly uniform in depth is not scaled up" begin
     # The envelope is restricted to what a wave amplitude can produce and
     # then scaled back to `amplitude`. What YBJ() keeps of a packet much

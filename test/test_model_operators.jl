@@ -115,6 +115,34 @@ end
     @test a_ell_from_N2([2.0, 0.0], 1.0)[1] == 0.5
     @test_throws ArgumentError a_ell_from_N2([0.0, 1.0], 1.0)
     @test_throws ArgumentError a_ell_from_N2([1.0, -1.0], 1.0)
+
+    for T in (Float32, Float64)
+        flat = RectilinearGrid(T; size=(4, 4, 1), extent=(2π, 2π, 1))
+        single = @test_nowarn QGYBJModel(grid=flat, coriolis=1,
+            stratification=AnalyticalProfile(z -> -z), verbose=false)
+        try
+            c = single.runtime.coefficients
+            @test only(c.N²) == 0.5
+            @test only(c.N²_face) == 0.5sqrt(eps(Float64))
+            @test only(c.a_ell) == inv(only(c.N²_face))
+            step!(single, ExponentialRungeKutta2(Δt=0.01))
+            @test all(isfinite, values(wave_energy(single)))
+        finally
+            finalize_model!(single)
+        end
+    end
+end
+
+@testset "Stratification is validated at cell centers" begin
+    grid = RectilinearGrid(size=(4, 4, 2), extent=(2π, 2π, 2))
+    for invalid in (NaN, Inf, -Inf, 0.0, -1.0)
+        profile = AnalyticalProfile(z -> z == grid.z[1] ? invalid : 1.0)
+        @test_throws ArgumentError QGYBJModel(; grid, stratification=profile, verbose=false)
+    end
+    single_precision = RectilinearGrid(Float32; size=grid.size, extent=grid.extent)
+    too_large = AnalyticalProfile(z -> z == single_precision.z[1] ? 1e40 : 1.0)
+    @test_throws ArgumentError QGYBJModel(grid=single_precision, stratification=too_large,
+                                          verbose=false)
 end
 
 @testset "Horizontal-mean QG PV inversion retains vertical structure" begin
@@ -431,6 +459,23 @@ remove_column_means(φ) = φ .- sum(φ; dims=1) ./ size(φ, 1)
     end
 end
 
+@testset "Singular Helmholtz columns retain their independent equations" begin
+    for T in (Float32, Float64), b in ([0, 2], [-2, 0], [0, 2, -2, 0])
+        nz = length(b)
+        grid = RectilinearGrid(T; size=(2, 1, nz), extent=(2π, 2π, nz))
+        a, drift = ones(T, nz), T.(b)
+        φ = Complex{T}[complex(k, i*k^2) for k in 1:nz, i in 1:2, j in 1:1]
+        φ = remove_column_means(φ)
+        bot_bc, top_bc = fill(0.5im, 2, 1), fill(-0.25im, 2, 1)
+        for α in (0, 1)
+            rhs = helmholtz_rhs(φ, grid, a, drift, α, bot_bc, top_bc)
+            invert_helmholtz!(rhs, rhs, QGYBJplus.RuntimeGeometry(grid);
+                              a, b=drift, scale_kh2=α, bot_bc, top_bc)
+            @test rhs ≈ φ
+        end
+    end
+end
+
 @testset "General Helmholtz pivots at the first or an interior row" begin
     # At kx=1 the two-row matrix is [0 -1; 3 -4]. The three-row
     # cases exercise a swap with a second superdiagonal, and a zero
@@ -448,6 +493,35 @@ end
         invert_helmholtz!(rhs, rhs, model; a, b)
         @test rhs ≈ expected
     end
+end
+
+@testset "General Helmholtz pivots nonsingular columns" begin
+    # The first two systems have zero or nearly zero first pivots. Drift
+    # can do the same at positive shift. The final system loses its second
+    # pivot after eliminating the first row.
+    for (α, a, b) in ((-1.0, ones(2), zeros(2)),
+                       (nextfloat(-1.0), ones(2), zeros(2)),
+                       (1.0, ones(2), fill(-4.0, 2)),
+                       (-2.0, [1.0, 0.75, 1.0], [0.0, 0.5, 0.0]))
+        nz = length(a)
+        grid = RectilinearGrid(size=(2, 1, nz), extent=(2π, 2π, nz))
+        geometry = QGYBJplus.RuntimeGeometry(grid)
+        φ = zeros(ComplexF64, nz, 2, 1)
+        φ[:, 2, 1] .= [k + im * k^2 for k in 1:nz]
+        bot_bc = fill(0.3 + 0.2im, 2, 1)
+        top_bc = fill(-0.4im, 2, 1)
+        rhs = helmholtz_rhs(φ, grid, a, b, α, bot_bc, top_bc)
+        invert_helmholtz!(rhs, rhs, geometry; a, b, scale_kh2=α, bot_bc, top_bc)
+        @test rhs ≈ φ rtol=1e-12
+    end
+
+    # The bottom row is independent of the much larger value one level up.
+    grid = RectilinearGrid(size=(2, 1, 2), extent=(2π, 2π, 2))
+    rhs = zeros(2, 2, 1)
+    rhs[:, 2, 1] .= (-1e-12, -1e8)
+    invert_helmholtz!(rhs, rhs, QGYBJplus.RuntimeGeometry(grid);
+                      a=[1.0, 0.5], b=[-2.0, 0.0])
+    @test rhs[1, 2, 1] == 1e-12
 end
 
 @testset "General Helmholtz preserves long Float32 modes" begin
@@ -481,6 +555,30 @@ end
     rhs[3, 2, 1] = a[3]
     invert_helmholtz!(rhs, rhs, G; a, b)
     @test rhs ≈ expected rtol=1e-6
+end
+
+@testset "Vertical stencils and energies are independent of grid height" begin
+    function invert_at_height(bottom)
+        grid = RectilinearGrid(Float32; size=(8, 8, 10),
+            x=(0, 2π), y=(0, 2π), z=(bottom, bottom + 1))
+        model = QGYBJModel(; grid, coriolis=1, stratification=1, verbose=false)
+        try
+            profile = cospi.(((1:10) .- 0.5) ./ 10)
+            for i in (2, 8)
+                model.fields.q[:, i, 1] .= profile
+                model.fields.B[:, i, 1] .= profile
+            end
+            invert_q_to_psi!(model)
+            invert_B_to_A!(model)
+            energies = QGYBJplus._energy_components(model, model.fields)
+            @test energies[2] > 0 && energies[5] > 0
+            return copy(model.fields.psi), copy(model.fields.C), energies
+        finally
+            finalize_model!(model)
+        end
+    end
+    # Float32 still resolves the centres here, but their spacing rounds away from dz.
+    @test invert_at_height(500_000) == invert_at_height(0)
 end
 
 """Average values on the faces above each level onto cell centres (w = 0 below)."""

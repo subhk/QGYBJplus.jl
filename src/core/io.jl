@@ -461,6 +461,17 @@ function _diagnostics_specification(simulation::Simulation)
         overwrite=output isa NetCDFOutput && output.overwrite)
 end
 
+"""Energy files under a replaced state directory belong to the discarded run."""
+function _resume_energy_history(simulation, state_plan)
+    state_plan === nothing && return true
+    (state_plan.checkpoint !== nothing || isempty(state_plan.stale)) && return true
+    diagnostics = _diagnostics_specification(simulation)
+    (diagnostics === false || !isdir(diagnostics.path)) && return true
+    state_directory = realpath(simulation.run_options.output.path)
+    relative = relpath(realpath(diagnostics.path), state_directory)
+    return isabspath(relative) || first(splitpath(relative)) == ".."
+end
+
 function _prepare_simulation_diagnostics!(simulation::Simulation; resume::Bool=true)
     specification = _diagnostics_specification(simulation)
     if specification === false
@@ -663,17 +674,24 @@ end
     keep_wave = keep_mode(wave_mask, i, j)
     keep_flow = keep_mode(flow_mask, i, j)
     if keep_wave || keep_flow
+        opposite_i = i == 1 ? 1 : length(kx) - i + 2
+        opposite_j = j == 1 ? 1 : length(ky) - j + 2
         @inbounds kh² = kx[i]^2 + ky[j]^2
+        # Flow velocities use first derivatives with zero Nyquist weights.
+        # Wave energies still use the full horizontal wavenumber.
         flow_kh² = _real_derivative_wavenumber(kx, i)^2 +
                    _real_derivative_wavenumber(ky, j)^2
         for k in 1:nz
             @inbounds if keep_flow
-                # Horizontal fields use a full complex FFT, so Parseval assigns
-                # the zero mode the same weight as every other stored coefficient.
-                mean_flow_KE += flow_kh² * abs2(psi[k, i, j])
+                # Average conjugate partners to recover the spectrum of real(ψ).
+                ψ = psi[k, i, j]
+                partner = conj(psi[k, opposite_i, opposite_j])
+                mean_flow_KE += flow_kh² * abs2(ψ / 2 + partner / 2)
 
                 if k < nz
-                    ψz = (psi[k + 1, i, j] - psi[k, i, j]) / dz
+                    Δψ = psi[k + 1, i, j] - ψ
+                    Δpartner = conj(psi[k + 1, opposite_i, opposite_j]) - partner
+                    ψz = (Δψ / 2 + Δpartner / 2) / dz
                     mean_flow_PE += a_ell[k] * abs2(ψz)
                 end
             end
@@ -941,21 +959,9 @@ function _read_restart(model::QGYBJModel, path::AbstractString)
                 "model requires $expected"))
         end
         _check_restart_configuration(model, dataset, path)
-        required = ("q_hat_real", "q_hat_imag",
-                    "B_hat_real", "B_hat_imag")
-        all(name -> haskey(dataset, name), required) ||
-            throw(ArgumentError("restart file is missing prognostic fields"))
-        q = _from_xyz(dataset["q_hat_real"][:, :, :] .+
-                      im .* dataset["q_hat_imag"][:, :, :])
-        B = _from_xyz(dataset["B_hat_real"][:, :, :] .+
-                      im .* dataset["B_hat_imag"][:, :, :])
         fields = model.fields
-        size(q) == size(fields.q) ||
-            throw(DimensionMismatch("restart q dimensions do not match model grid"))
-        size(B) == size(q) ||
-            throw(DimensionMismatch("restart B dimensions do not match restart q"))
-        q = _validated_restart_field(q, fields.q, "q", path)
-        B = _validated_restart_field(B, fields.B, "B", path)
+        q = _read_restart_spectrum(dataset, "q", fields.q, path)
+        B = _read_restart_spectrum(dataset, "B", fields.B, path)
         psi = model.physics.flow isa FixedFlow ?
               _read_restart_streamfunction(dataset, path, fields.psi) : nothing
         if haskey(dataset.attrib, "flow_evolution")
@@ -986,6 +992,27 @@ function _read_restart(model::QGYBJModel, path::AbstractString)
     end
 end
 
+"""Read both full x-y-z components of a checkpoint spectrum before combining them."""
+function _read_restart_spectrum(dataset, field, destination, path)
+    nz, nx, ny = size(destination)
+    expected = (nx, ny, nz)
+    re, im_part = map(("real", "imag")) do part
+        name = "$(field)_hat_$part"
+        haskey(dataset, name) || throw(ArgumentError("restart $path is missing $name"))
+        variable = dataset[name]
+        size(variable) == expected || throw(DimensionMismatch(
+            "restart $name in $path has size $(size(variable)); expected $expected"))
+        for (dim, axis) in zip(dimnames(variable), (:x, :y, :z))
+            named = dim == "kx_index" ? :x : dim == "ky_index" ? :y : _axis_of(dim)
+            (named === nothing || named === axis) || throw(DimensionMismatch(
+                "restart $name in $path has dimension $dim on its $axis axis"))
+        end
+        return variable[:, :, :]
+    end
+    values = _from_xyz(re .+ im .* im_part)
+    return _validated_restart_field(values, destination, field, path)
+end
+
 """Validate and convert a checkpoint field on the host before modifying the model."""
 function _validated_restart_field(values, destination, name, path)
     description = "restart $name in $path"
@@ -1002,55 +1029,66 @@ prescribed rather than inverted from q: the Fourier coefficients `psi_hat`,
 or else the physical `psi` of an older file, transformed.
 """
 function _read_restart_streamfunction(dataset, path, destination)
-    psi = if haskey(dataset, "psi_hat_real") && haskey(dataset, "psi_hat_imag")
-        _from_xyz(dataset["psi_hat_real"][:, :, :] .+
-                  im .* dataset["psi_hat_imag"][:, :, :])
-    elseif haskey(dataset, "psi")
-        values = _from_xyz(dataset["psi"][:, :, :])
-        physical = ComplexF64.(_checked_field_values(values, "restart ψ in $path"))
-        FFTW.fft!(physical, (2, 3))
-    else
-        throw(ArgumentError(
-            "restart file $path holds no streamfunction, which a FixedFlow " *
-            "model needs: its flow is prescribed, not inverted from q"))
+    if haskey(dataset, "psi_hat_real") || haskey(dataset, "psi_hat_imag")
+        return _read_restart_spectrum(dataset, "psi", destination, path)
     end
-    size(psi) == size(destination) ||
+    haskey(dataset, "psi") || throw(ArgumentError(
+        "restart file $path holds no streamfunction, which a FixedFlow " *
+        "model needs: its flow is prescribed, not inverted from q"))
+    values = _from_xyz(dataset["psi"][:, :, :])
+    size(values) == size(destination) ||
         throw(DimensionMismatch("restart ψ dimensions do not match restart q"))
+    psi = ComplexF64.(_checked_field_values(values, "restart ψ in $path"))
+    FFTW.fft!(psi, (2, 3))
     return _validated_restart_field(psi, destination, "ψ", path)
 end
 
-"""
-Compare the grid, f, and N² recorded in a restart file with `model`. The
-Fourier coefficients require matching extents and origins. A different f or
-N² changes how q is inverted, which may be intended, so it only warns.
-"""
+"""Check the grid locations recorded in a checkpoint, including its origin."""
+function _check_restart_axis(dataset, path, name, expected, extent_name, extent, bound)
+    haskey(dataset, name) || return
+    variable = dataset[name]
+    size(variable) == size(expected) || throw(DimensionMismatch(
+        "restart $name dimensions in $path do not match the model grid"))
+    stored = _checked_field_values(variable[:], "restart $name coordinates in $path")
+    # State files write coordinates as Float64 and extents in the grid's
+    # native precision. Account for how a Float32 grid formed its nodes.
+    stored_float32 = if haskey(dataset.attrib, extent_name)
+        dataset.attrib[extent_name] isa Float32
+    else
+        all(value -> value == Float32(value), stored)
+    end
+    mixed = stored_float32 != (eltype(expected) === Float32)
+    precision = mixed ? eps(Float32) : eps(Float64)
+    atol = 4 * precision * Float64(extent)
+    matches = all(eachindex(expected)) do k
+        if k == bound
+            # Input bounds have no accumulated spacing error.
+            return mixed ? Float32(stored[k]) == Float32(expected[k]) :
+                           isapprox(stored[k], expected[k]; rtol=eps(Float64))
+        end
+        isapprox(stored[k], expected[k]; atol, rtol=mixed ? precision : 0)
+    end
+    matches || throw(ArgumentError("restart $name coordinates in $path differ from the model grid"))
+    return nothing
+end
+
+"""Check the checkpoint grid and warn when f or N² would change the inversion."""
 function _check_restart_configuration(model::QGYBJModel, dataset, path)
     attributes = dataset.attrib
-    for (name, value) in zip(("Lx", "Ly", "Lz"), model.grid.extent)
+    grid = model.grid
+    for (name, value) in zip(("Lx", "Ly", "Lz"), grid.extent)
         haskey(attributes, name) || continue
         stored = Float64(attributes[name])
         isapprox(stored, value; rtol=1e-6) || throw(ArgumentError(
             "restart file $path is for a domain with $name = $stored; " *
             "the model has $name = $value"))
     end
-    # Fourier phases are relative to the first horizontal node. Equal extents
-    # alone also do not guarantee the same vertical levels. Older checkpoints
-    # may omit coordinates. Allow rounding across Float32/Float64 restarts.
-    grid = model.grid
-    for (name, nodes, spacing) in (("x", grid.x, grid.dx), ("y", grid.y, grid.dy),
-                                    ("z", grid.z, grid.dz))
-        haskey(dataset, name) || continue
-        saved = dataset[name][:]
-        # Coordinates are serialized as Float64. The extent attribute
-        # preserves the original grid precision when available.
-        extent = get(attributes, "L" * name, nothing)
-        resolution = extent isa Float64 && eltype(nodes) === Float64 ?
-                     eps(Float64) : eps(Float32)
-        tolerance = min(spacing / 4, 4resolution * max(maximum(abs, nodes), spacing))
-        length(saved) == length(nodes) &&
-            all(v isa Real && abs(v - x) <= tolerance for (v, x) in zip(saved, nodes)) ||
-            throw(ArgumentError("restart file $path has different $name coordinates"))
-    end
+    Lx, Ly, Lz = grid.extent
+    _check_restart_axis(dataset, path, "x", grid.x, "Lx", Lx, 1)
+    _check_restart_axis(dataset, path, "y", grid.y, "Ly", Ly, 1)
+    _check_restart_axis(dataset, path, "z", grid.z, "Lz", Lz, nothing)
+    _check_restart_axis(dataset, path, "z_face", @view(grid.z_faces[2:end]),
+                        "Lz", Lz, length(grid.z))
     f = model.physics.coriolis.f
     if haskey(attributes, "f0") && !isapprox(Float64(attributes["f0"]), f; rtol=1e-6)
         @warn "Restart file $path was written with f0 = $(attributes["f0"]); " *
@@ -1075,8 +1113,8 @@ end
     restore!(simulation, path)
 
 Restore the prognostic `q` and `B` fields from a simulation state file and
-rebuild the model's diagnostic fields. The stored grid coordinates, size,
-and resolution must match. A different f or N² warns.
+rebuild the model's diagnostic fields. The grid dimensions, extents, and
+recorded coordinates must match. A different f or N² produces a warning.
 
 A `FixedFlow` model takes its prescribed streamfunction from the file; an
 evolving flow is inverted from the restored q.

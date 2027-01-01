@@ -1,5 +1,7 @@
 # GitLab CI for QGYBJplus.jl
-# Mirrors .github/workflows/ci.yml (Linux only -- GitLab shared runners are Linux).
+# Mirrors .github/workflows/ci.yml on Linux (GitLab's shared runners): the
+# oldest supported and the current Julia, a multithreaded run, and the CUDA
+# extension load.
 
 stages:
   - test
@@ -11,37 +13,47 @@ variables:
   # Keep the depot inside the project dir so it can be cached between jobs.
   JULIA_DEPOT_PATH: "$CI_PROJECT_DIR/.julia"
 
-cache:
-  key:
-    files:
-      - Project.toml
-  paths:
-    - .julia/artifacts
-    - .julia/packages
-    - .julia/compiled
-
 .julia_test:
   stage: test
+  image: julia:$JULIA_VERSION
+  timeout: 1 hour
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  # One cache per Julia version: compiled code is version-specific.
+  cache:
+    key:
+      files:
+        - Project.toml
+      prefix: julia-$JULIA_VERSION
+    paths:
+      - .julia/artifacts
+      - .julia/packages
+      - .julia/compiled
   script:
     - julia --project=. -e 'using Pkg; Pkg.instantiate()'
-    - julia --project=. -e 'using Pkg; Pkg.test(coverage=true)'
+    - julia --project=. -e 'using Pkg; Pkg.test()'
 
+# The only job with coverage. It tracks src/ alone: tracking every file
+# (coverage=true with the depot inside the project) makes Julia 1.11 and
+# later recompile the dependencies and leaves .cov files in the cache.
 test:julia-1.10:
   extends: .julia_test
-  image: julia:1.10
-  # Coverage report is produced by this job only, to avoid duplicate uploads.
-  after_script:
+  variables:
+    JULIA_VERSION: "1.10"
+  script:
+    - julia --project=. -e 'using Pkg; Pkg.instantiate()'
+    - julia --project=. -e 'using Pkg; Pkg.test(coverage="@" * joinpath(pwd(), "src"))'
     - |
-      julia --project=. -e '
-        using Pkg; Pkg.add(["Coverage", "CoverageTools"]);
-        using Coverage;
-        cov = process_folder();
-        LCOV.writefile("lcov.info", cov);
-        covered, total = get_summary(cov);
-        println("Test coverage: ", round(100 * covered / total, digits = 2), "%")
+      julia -e '
+        using Pkg
+        Pkg.activate(temp=true)
+        Pkg.add("CoverageTools")
+        using CoverageTools
+        coverage = process_folder("src")
+        LCOV.writefile("lcov.info", coverage)
+        covered, total = get_summary(coverage)
+        println("Test coverage: ", round(100 * covered / total, digits=2), "%")
       '
   coverage: '/Test coverage: (\d+\.\d+)%/'
   artifacts:
@@ -50,20 +62,32 @@ test:julia-1.10:
       - lcov.info
     expire_in: 1 week
 
-test:julia-1.11:
+test:julia-1:
   extends: .julia_test
-  image: julia:1.11
+  variables:
+    JULIA_VERSION: "1"
 
-test:julia-1.12:
+# Multithreaded CPU kernels, as the GitHub threads job.
+threads-test:
   extends: .julia_test
-  image: julia:1.12
+  variables:
+    JULIA_VERSION: "1.10"
+    JULIA_NUM_THREADS: "4"
 
-mpi-test:
-  stage: test
-  image: julia:1.10
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+# No GPU on the runner: this checks that the extension loads and that GPU()
+# resolves to the CUDA backend.
+cuda-extension:
+  extends: .julia_test
+  variables:
+    JULIA_VERSION: "1.10"
   script:
-    - julia --project=. -e 'using Pkg; Pkg.instantiate()'
-    - julia --project=. -e 'using Pkg; Pkg.test()'
+    - |
+      julia -e '
+        using Pkg
+        Pkg.activate(temp=true)
+        Pkg.develop(path=pwd())
+        Pkg.add("CUDA")
+        using CUDA, QGYBJplus
+        @assert Base.get_extension(QGYBJplus, :QGYBJplusCUDAExt) !== nothing
+        @assert GPU().backend isa CUDA.CUDABackend
+      '

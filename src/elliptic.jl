@@ -48,16 +48,13 @@ Second-order finite differences in z lead to a tridiagonal system:
 
     dl[k] * x[k-1] + d[k] * x[k] + du[k] * x[k+1] = rhs[k]
 
-The flux operators use Thomas elimination. The general Helmholtz solver
-also pivots adjacent rows when the drift or shift makes a pivot too small.
+The flux-form inversions use a Thomas sweep. The general Helmholtz stencil
+uses tridiagonal elimination with partial pivoting.
 Every horizontal mode is an independent column, so each solve is one
 KernelAbstractions kernel with one work item per (kₓ, kᵧ) column. The matrix
-is real, so the complex right-hand side is solved in one sweep; that is
-operation-for-operation the separate real and imaginary solves.
+is real, so both parts of the complex right-hand side are solved together.
 
-The modified superdiagonal of every sweep is kept in a real `(nz, nx, ny)`
-scratch array (`tridiagonal_scratch`), borrowed from the model workspace.
-The general solver borrows a second buffer from the workspace for row swaps.
+The sweeps borrow their superdiagonal storage from the model workspace.
 
 FORTRAN CORRESPONDENCE:
 ----------------------
@@ -72,8 +69,8 @@ module Elliptic
 
 using KernelAbstractions: @kernel, @index, @Const, get_backend
 using ..QGYBJplus: RuntimeGeometry, ModelFields, launch!, on_backend,
-                   vertical_spacing, tridiagonal_scratch, first_value,
-                   in_precision, with_scratch, scratch_like
+                   vertical_spacing, tridiagonal_scratch, with_scratch, scratch_like, first_value,
+                   in_precision
 
 #=
 ================================================================================
@@ -113,8 +110,8 @@ end
 Solve a shifted Neumann column whose rows have diagonal
 `-(lower + upper + shift)`. After eliminating the lower diagonal, the
 pivot of the sign-reversed row is `upper + remainder`. Propagate the fraction
-`remainder / pivot` so a small shift survives without cancellation.
-When given, `C` receives the vertical derivative.
+`remainder / pivot` so a small shift survives without cancellation. When
+given, `C` receives the vertical derivative.
 """
 @inline function _solve_shifted_neumann!(x, C, c, column)
     i, j, nz, Δz, shift = column.i, column.j, column.nz, column.Δz, column.shift
@@ -190,75 +187,92 @@ struct HelmholtzColumn{A, B, R, BB, TB, T}
     shift::T
 end
 
-@inline function neumann_row(s::HelmholtzColumn, k)
+@inline function tridiagonal_row(s::HelmholtzColumn, k)
     @inbounds begin
         half_drift = s.b[k] * s.Δz / 2
         lower = s.a[k] - half_drift
         upper = s.a[k] + half_drift
+        # At an interior level opposing drift terms can hide 2a in lower + upper.
+        diagonal = -(2s.a[k] + s.shift)
         forcing = s.Δz² * s.rhs[k, s.i, s.j]
         if k == 1
             s.bot_bc === nothing ||
                 (forcing += lower * s.Δz * s.bot_bc[s.i, s.j])
             lower = zero(lower)
+            diagonal = -(upper + s.shift)
         elseif k == s.nz
             s.top_bc === nothing ||
                 (forcing -= upper * s.Δz * s.top_bc[s.i, s.j])
             upper = zero(upper)
+            diagonal = -(lower + s.shift)
         end
     end
-    return lower, upper, forcing
+    return lower, diagonal, upper, forcing
 end
 
 """
-General Helmholtz columns may need partial pivoting when drift or a negative
-shift cancels a diagonal. Keep the reduced row d*x[k] - u*x[k+1] = r in
-registers. A row swap introduces one extra superdiagonal (c2). Track the
-row sum d-u separately so a small horizontal shift survives elimination.
+Eliminate a general Helmholtz column with adjacent-row partial pivoting.
+Swapping in the next row introduces a second superdiagonal. Carry the row
+sum separately through elimination: at the last row it gives the diagonal
+without subtracting nearly equal diffusion terms for a long horizontal wave.
+For a pivot `d`, row sum `s` and second superdiagonal `v`, back substitution
+uses `d(x[k] - x[k+1]) = rhs - s*x[k+1] + v*(x[k+1] - x[k+2])`.
 """
-@inline function _solve_helmholtz_column!(x, c, c2, s::HelmholtzColumn, gauge)
-    i, j, nz, shift = s.i, s.j, s.nz, s.shift
-    _, upper, forcing = neumann_row(s, 1)
-    u = gauge ? zero(shift) : upper
-    rowsum = gauge ? one(shift) : shift
-    d = u + rowsum
-    r = gauge ? zero(eltype(x)) : -forcing
+@inline function _solve_helmholtz_column!(x, sums, second_upper, column, gauge)
+    i, j, nz = column.i, column.j, column.nz
+    _, diagonal, upper, forcing = tridiagonal_row(column, 1)
+    row_sum = -column.shift
     @inbounds for k in 1:(nz - 1)
-        lower, upper, forcing = neumann_row(s, k + 1)
-        # Opposing off-diagonals can hide diffusion in their rounded sum.
-        opposing = real(lower) < 0 < real(upper) || real(upper) < 0 < real(lower)
-        diagonal = (k + 1 == nz ? lower : 2s.a[k + 1]) + shift
-        # Threshold partial pivoting bounds the elimination multiplier by
-        # two and avoids repeated swaps of nearly equal rows. Those swaps
-        # accumulate roundoff in long, nearly depth-uniform Float32 modes.
-        if 2abs(d) >= abs(lower)
-            c[k, i, j] = u / d
-            c2[k, i, j] = zero(shift)
-            x[k, i, j] = r / d
-            rowsum = shift + lower * (rowsum / d)
-            d = opposing ? diagonal - lower * c[k, i, j] : upper + rowsum
-            u = upper
-            r = lower * x[k, i, j] - forcing
+        lower, next_diagonal, next_upper, next_forcing = tridiagonal_row(column, k + 1)
+        if gauge && iszero(diagonal) && iszero(lower)
+            # An additional free difference in a disconnected column.
+            # Choose x[k] = x[k+1] and carry the next equation forward.
+            sums[k, i, j] = zero(row_sum)
+            second_upper[k, i, j] = zero(upper)
+            x[k, i, j] = zero(forcing)
+            diagonal, upper, forcing = next_diagonal, next_upper, next_forcing
+        elseif abs(diagonal) >= abs(lower)
+            factor = lower / diagonal
+            sums[k, i, j] = row_sum / diagonal
+            second_upper[k, i, j] = zero(upper)
+            x[k, i, j] = forcing / diagonal
+            diagonal = next_diagonal - factor * upper
+            upper = next_upper
+            forcing = next_forcing - factor * forcing
+            row_sum = -column.shift - factor * row_sum
         else
-            # Use the next equation to express x[k] in terms of both
-            # following levels. Its RHS was read before writing x[k], so
-            # this also works when the solution aliases the RHS.
-            ratio = d / lower
-            c[k, i, j] = diagonal / lower
-            c2[k, i, j] = -upper / lower
-            x[k, i, j] = forcing / lower
-            rowsum += ratio * shift
-            d = opposing ? ratio * diagonal - u : ratio * upper + rowsum
-            u = ratio * upper
-            r -= ratio * forcing
+            factor = diagonal / lower
+            sums[k, i, j] = -column.shift / lower
+            second_upper[k, i, j] = next_upper / lower
+            x[k, i, j] = next_forcing / lower
+            diagonal = upper - factor * next_diagonal
+            upper = -factor * next_upper
+            forcing -= factor * next_forcing
+            row_sum += factor * column.shift
+        end
+        # On long waves the row sum is small and well resolved. Use it to
+        # form the next pivot whenever the subtraction is well conditioned.
+        if abs(row_sum) <= abs(upper) / 2
+            diagonal = row_sum - upper
         end
     end
-    above = r / d
-    @inbounds x[nz, i, j] = above
-    second = zero(eltype(x))
-    @inbounds for k in (nz - 1):-1:1
-        value = x[k, i, j] + c[k, i, j] * above + real(c2[k, i, j]) * second
-        x[k, i, j] = value
-        second, above = above, value
+    @inbounds begin
+        # With zero shift the last pivot vanishes. After row pivoting, the
+        # independent equations are retained above it and x[nz] is free.
+        above = gauge ? zero(forcing) : forcing / row_sum
+        x[nz, i, j] = above
+        difference = zero(above)
+        # Write the pivot row about x[k+1] to resolve small differences in
+        # nearly depth-constant solutions. When the row barely couples to
+        # the value above, evaluate x[k] directly to retain small values.
+        for k in (nz - 1):-1:1
+            adjusted_rhs = x[k, i, j] + second_upper[k, i, j] * difference
+            weight = sums[k, i, j]
+            difference = adjusted_rhs - weight * above
+            above = abs(1 - weight) < abs(weight) ?
+                    adjusted_rhs + (1 - weight) * above : above + difference
+            x[k, i, j] = above
+        end
     end
     return nothing
 end
@@ -470,7 +484,7 @@ Boundary flux terms are added to RHS:
 - `b::AbstractVector`: First derivative coefficient b(z), length nz (default zeros)
 - `scale_kh2::Real`: Multiplier α for kₕ² term (default 1.0)
 - `bot_bc`, `top_bc`: Optional boundary flux arrays (nx, ny) for non-zero Neumann BCs
-- `workspace`: Optional model workspace supplying the solver scratch
+- `workspace`: Optional model workspace supplying the tridiagonal solver buffers
 
 `dstk` and `rhs` must share the geometry's shape and execution backend. The
 coefficient vectors and boundary flux arrays may be supplied on the host.
@@ -479,9 +493,9 @@ coefficient vectors and boundary flux arrays may be supplied on the host.
 Where `scale_kh2 × kₕ² = 0` — the horizontal-mean column, and every column when
 `scale_kh2 = 0` — the Neumann problem is singular: constants are in its null
 space, and a solution exists only for a compatible right-hand side. Such a
-column is solved with the bottom-row equation replaced by `φ[1] = 0` (that row
-is redundant when the right-hand side is compatible), and its vertical mean is
-then removed. With `nz = 1` a singular column is set to zero, with a warning
+column is solved by pivoting the original equations, setting the free top
+value to zero during back substitution, and removing the vertical mean.
+With `nz = 1` a singular column is set to zero, with a warning
 when its right-hand side is nonzero.
 
 # Fortran Correspondence
@@ -537,12 +551,9 @@ function invert_helmholtz!(dstk, rhs, G::RuntimeGeometry;
     Δz = vertical_spacing(G)
     T = typeof(Δz)
     with_scratch(workspace) do
-        c = tridiagonal_scratch(workspace, dstk)
-        # The pool stores complex fields. Only the real part is needed here.
-        c2 = scratch_like(workspace, dstk)
         launch!(_helmholtz_kernel!, backend, (nx, ny),
-                dstk, c, c2, rhs, G.kx, G.ky,
-                on_backend(backend, in_precision(a, T)),
+                dstk, tridiagonal_scratch(workspace, dstk), scratch_like(workspace, dstk),
+                rhs, G.kx, G.ky, on_backend(backend, in_precision(a, T)),
                 on_backend(backend, in_precision(b, T)),
                 on_backend(backend, in_precision(bot_bc, T)),
                 on_backend(backend, in_precision(top_bc, T)),
@@ -563,7 +574,7 @@ end
     end
 end
 
-@kernel function _helmholtz_kernel!(φ, c, c2, rhs, @Const(kx), @Const(ky),
+@kernel function _helmholtz_kernel!(φ, sums, second_upper, rhs, @Const(kx), @Const(ky),
                                     @Const(a), @Const(b), bot_bc, top_bc,
                                     Δz, Δz², α, nz)
     i, j = @index(Global, NTuple)
@@ -571,7 +582,7 @@ end
     singular = iszero(α * kₕ²)
     column = HelmholtzColumn(a, b, rhs, bot_bc, top_bc, i, j, nz,
                              Δz, Δz², α * kₕ² * Δz²)
-    _solve_helmholtz_column!(φ, c, c2, column, singular)
+    _solve_helmholtz_column!(φ, sums, second_upper, column, singular)
     if singular
         # Fix the constant null mode with a zero vertical mean.
         mean_value = zero(eltype(φ))

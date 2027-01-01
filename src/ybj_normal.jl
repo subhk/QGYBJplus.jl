@@ -279,7 +279,9 @@ For each horizontal wavenumber (kₓ, kᵧ):
 **Stage 1: Cumulative Integration**
 ```julia
 Ã[1] = 0
-Ã[k] = Ã[k-1] + (Σⱼ₌₁ᵏ⁻¹ B[j]) × N²_face[k-1]/f₀² × dz²
+C[k-1] = (Σⱼ₌₁ᵏ⁻¹ B[j]) × N²_face[k-1]/f₀² × dz
+Ã[k] = Ã[k-1] + C[k-1] × dz
+C[nz] = 0                      # Neumann BC at top
 ```
 
 **Stage 2: Apply Sigma Constraint**
@@ -287,12 +289,6 @@ For each horizontal wavenumber (kₓ, kᵧ):
 sumA = Σₖ Ã[k]
 adj = (σ - sumA) / nz
 A[k] = Ã[k] + adj   # Enforce ∫A = σ
-```
-
-**Stage 3: Compute Vertical Derivative**
-```julia
-C[k] = (A[k+1] - A[k]) / dz   # Forward difference
-C[nz] = 0                      # Neumann BC at top
 ```
 
 # Arguments
@@ -410,10 +406,13 @@ end
             @inbounds begin
                 cumulative_B = _accumulate(cumulative_B,
                                            _envelope_increment(B, BI, k - 1, i, j))
-                A[k, i, j] = A[k - 1, i, j] +
-                    _combine(cumulative_B) * N²[k - 1] * inv_f² * Δz^2
+                # The integrated flux gives A_z independently of the mean
+                # of A, which can be much larger than its vertical variation.
+                C[k - 1, i, j] = _combine(cumulative_B) * N²[k - 1] * inv_f² * Δz
+                A[k, i, j] = A[k - 1, i, j] + C[k - 1, i, j] * Δz
             end
         end
+        @inbounds C[nz, i, j] = zero(eltype(C))
         # Stage 2: enforce mean(A) = σ(i,j)/nz
         sum_A = zero(eltype(A))
         for k in 1:nz
@@ -423,11 +422,6 @@ end
         for k in 1:nz
             @inbounds A[k, i, j] += adjustment
         end
-        # Stage 3: C = A_z by forward differences; top C = 0
-        for k in 1:(nz - 1)
-            @inbounds C[k, i, j] = (A[k + 1, i, j] - A[k, i, j]) / Δz
-        end
-        @inbounds C[nz, i, j] = zero(eltype(C))
     else
         for k in 1:nz
             @inbounds A[k, i, j] = zero(eltype(A))
