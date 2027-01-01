@@ -21,7 +21,16 @@ Use `pv_method=:barotropic` for an imposed vertically uniform flow, as in the
 Asselin dipole example. `pv_method=:none` leaves q unchanged, so it suits only
 a `FixedFlow()` model, whose ψ is prescribed: an evolving flow is inverted from
 q, and `set!` rejects `:none` for it. `set!` checks all of its arguments, and
-reads every array and file, before it changes the model.
+reads every array and file, before it changes the model. Initial values
+and their Fourier coefficients must remain finite in the grid's precision.
+When setting the flow after the waves, `YBJ()` also updates the wave
+amplitude because its depth mean depends on the new flow.
+
+A call that sets only the waves (`set!(model; B=...)`, `set_wave_packet!`,
+`set_surface_waves!`) leaves the flow as it is. With `WaveMeanFeedback()`
+it replaces the wave part of q and keeps the balanced part, whichever
+`pv_method` set it. Pass `pv_method` to such a call to rebuild q from ψ by
+that rule instead.
 
 ## Mean flow from vorticity
 
@@ -162,8 +171,9 @@ dimensions but are not read as coordinates: degrees and level indices do not
 place points on the model's grid. A field with a vertical coordinate but
 without `x` and `y`, such as one on longitude and latitude, must have the
 grid's number of points in x and y, where it is taken as it is stored, and
-its levels are placed by their depths. A field without a vertical coordinate
-is taken to be on the model's grid. A NetCDF vertical coordinate
+its levels are placed by their depths. A field with `x` and `y` but no
+vertical coordinate is placed in x and y and must have the grid's number of
+levels. A field with neither is taken to be on the model's grid. A NetCDF vertical coordinate
 with a CF `positive` attribute holds heights in the grid's coordinates
 (`"up"`) or depths below the top of the grid (`"down"`), and the `z` of a
 QGYBJplus state file holds heights. Otherwise `z` is in the grid's

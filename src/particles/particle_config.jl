@@ -62,7 +62,7 @@ Base.@kwdef struct ParticleConfig3D{T<:AbstractFloat}
     y_min::T = 0.0
     y_max::T
     z_min::T = 0.0
-    z_max::T           # REQUIRED - pass depth if z_min omitted, else coordinate
+    z_max::T           # REQUIRED - a z coordinate (the helper functions also take a depth)
     
     # Particle distribution specification
     distribution_type::ParticleDistribution = UNIFORM_GRID

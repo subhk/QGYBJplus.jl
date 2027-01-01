@@ -457,7 +457,7 @@ end
             rm(blocked_state)
             QGYBJplus._prepare_run_output!(failing_simulation)
             mkdir(blocked_state)
-            @test_throws NCDatasets.NetCDFError run!(failing_simulation)
+            @test_throws ArgumentError run!(failing_simulation)
             @test failing_simulation.state == Failed
             @test failing_simulation.output_manager.closed
         finally

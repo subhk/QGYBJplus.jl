@@ -284,8 +284,8 @@ end
         @test restored_model.particles.particles.time_history ≈ [30.0, 40.0, 60.0]
     end
 
-    # A run ending on the release step has not moved the particles yet. They
-    # still start moving immediately when a new simulation resets the clock.
+    # Particles released within a step move over the rest of it. They keep
+    # moving when a new simulation resets the clock.
     model = particle_test_model()
     initialize_particles!(model, particles_in_box(-500.0; x_max=1e5, y_max=1e5,
                                                   nx=2, ny=2, save_interval=0.1,
@@ -296,7 +296,8 @@ end
     before = copy(Array(model.particles.particles.y))
     run!(first_run)
     @test model.particles.released
-    @test Array(model.particles.particles.y) == before
+    @test Array(model.particles.particles.y) != before
+    before = copy(Array(model.particles.particles.y))
     records = length(model.particles.particles.time_history)
     second_run = Simulation(model; Δt=0.1, stop_iteration=1, output=false,
                             diagnostics=false, verbose=false)

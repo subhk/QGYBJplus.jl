@@ -247,11 +247,12 @@ end
 Diagnose the balanced (Lagrangian-mean) velocity from the model's
 streamfunction into `model.fields.u` and `v`, and, with `compute_w`, its
 vertical velocity `w` from the QG omega equation (with the wave-PV forcing
-when the model has `WaveMeanFeedback`); otherwise `w = 0`. Uses the model's
-own coefficients, stratification profile, and dealiasing.
+when the model has `WaveMeanFeedback`); `compute_w=false` sets `w = 0`, and
+`compute_w=nothing` leaves `w` as it is. Uses the model's own coefficients,
+stratification profile, and dealiasing.
 """
 function Operators.compute_velocities!(model::QGYBJModel;
-    compute_w::Bool=true, use_ybj_w::Bool=false)
+    compute_w::Union{Bool, Nothing}=true, use_ybj_w::Bool=false)
     Operators._reject_use_ybj_w(use_ybj_w)
     context = _operator_context(model)
     _diagnostics_changed!(model)
@@ -312,7 +313,8 @@ function Operators.compute_ybj_vertical_velocity!(model::QGYBJModel;
     compute_ybj_vertical_velocity!(context.fields, context.grid, context.plans;
         f=context.f, N2=_reference_N²(model), N2_profile=context.N2,
         N2_face_profile=context.N2_face,
-        workspace=context.workspace, skip_inversion=true, t)
+        workspace=context.workspace, skip_inversion=true, t,
+        formulation=model.physics.formulation)
     return model
 end
 

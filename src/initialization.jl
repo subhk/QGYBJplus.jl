@@ -142,17 +142,6 @@ function init_random_psi!(psik, G::RuntimeGeometry, amplitude::Real;
 end
 
 """
-    apply_dealiasing_mask!(field, G::RuntimeGeometry)
-
-Apply the radial two-thirds dealiasing rule to a spectral field (see
-[`dealias_mask`](@ref)):
-- Keep integer wavenumbers with |k| < N/3
-- Radial cutoff ensures isotropic dealiasing
-"""
-apply_dealiasing_mask!(field, G::RuntimeGeometry) =
-    dealias!(field, field, RadialDealiasing(G.nx, G.ny))
-
-"""
     compute_energy_spectrum(field, G::RuntimeGeometry)
 
 Compute the horizontal energy spectrum E(k) of a spectral field, averaged over
@@ -269,12 +258,12 @@ add_balanced_component!(fields, geometry, a_ell)
 """
 function add_balanced_component!(S::ModelFields, G::RuntimeGeometry,
     a_ell::AbstractVector; workspace=nothing)
-    @info "Adding balanced component to initial state"
+    @debug "Adding balanced component to initial state"
 
     nz = G.nz
     length(a_ell) == nz || throw(DimensionMismatch("a_ell must have length $nz"))
     compute_q_from_psi!(S.q, S.psi, G, a_ell, vertical_spacing(G); workspace)
-    @info "Computed potential vorticity q from streamfunction"
+    @debug "Computed potential vorticity q from streamfunction"
     return S
 end
 

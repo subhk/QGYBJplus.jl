@@ -58,13 +58,16 @@ function _feedback_component(feedback::Symbol)
 end
 
 function _formulation_component(formulation, ybj_plus)
-    formulation isa WaveFormulation && return formulation
-    formulation === :ybj_plus && return YBJPlus()
-    formulation === :ybj && return YBJ()
-    formulation === :passive && return PassiveWave()
-    formulation === nothing ||
+    formulation === nothing && return ybj_plus ? YBJPlus() : YBJ()
+    component = formulation isa WaveFormulation ? formulation :
+                formulation === :ybj_plus ? YBJPlus() :
+                formulation === :ybj ? YBJ() :
+                formulation === :passive ? PassiveWave() :
         throw(ArgumentError("formulation must be :ybj_plus, :ybj, :passive, or a WaveFormulation"))
-    return ybj_plus ? YBJPlus() : YBJ()
+    # `ybj_plus=false` asks for YBJ(); any other formulation contradicts it.
+    ybj_plus || component isa YBJ || throw(ArgumentError(
+        "ybj_plus=false conflicts with formulation=$(repr(formulation)); give only one"))
+    return component
 end
 
 _dissipation_component(mode::DissipationMode) = mode
@@ -138,6 +141,12 @@ function QGYBJModel(; grid::RectilinearGrid,
               "the prescribed flow does not respond to the waves, so the model " *
               "runs without wave feedback. Use flow=EvolvingFlow() for two-way " *
               "coupling."
+    formulation_component isa PassiveWave && feedback_component isa WaveMeanFeedback &&
+        !(flow_component isa FixedFlow) &&
+        @warn "formulation=PassiveWave() with feedback=WaveMeanFeedback(): the " *
+              "envelope is advected as a passive field, but its wave potential " *
+              "vorticity still acts on the flow. Use feedback=NoFeedback() for " *
+              "an envelope that leaves the flow alone."
 
     physics = ModelPhysics(coriolis_component, stratification_component,
                            flow_component, feedback_component,

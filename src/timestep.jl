@@ -91,42 +91,6 @@ function ExponentialRungeKutta2(; Δt::Real)
     return ExponentialRungeKutta2{typeof(value)}(value, nothing, nothing)
 end
 
-_real_component(value) = complex(real(value), zero(real(value)))
-_imaginary_component(value) = complex(imag(value), zero(real(value)))
-_combine_components(BR, BI) = BR + im * BI
-
-"""
-Split a complex physical wave envelope into the separate spectra of its real
-and imaginary components.
-
-Taking `real` and `imag` of Fourier coefficients is not a valid field split:
-in general `FFT(real(B)) != real(FFT(B))`. This helper therefore transforms to
-physical space, separates the components, and transforms both back.
-"""
-function split_B_to_real_imag!(BRk, BIk, B, plans;
-                               Bphysical=nothing,
-                               component_physical=nothing)
-    Bphysical = Bphysical === nothing ?
-        allocate_fft_backward_dst(B, plans) : Bphysical
-    component_physical = component_physical === nothing ?
-        similar(Bphysical) : component_physical
-    Bphysical === component_physical &&
-        throw(ArgumentError("wave-component split requires distinct physical buffers"))
-
-    fft_backward!(Bphysical, B, plans)
-    kernel_map!(_real_component, component_physical, Bphysical)
-    kernel_map!(_imaginary_component, Bphysical, Bphysical)
-    fft_forward!(BRk, component_physical, plans)
-    fft_forward!(BIk, Bphysical, plans)
-    return BRk, BIk
-end
-
-"""Combine separate real/imaginary-component spectra into `FFT(BR + i BI)`."""
-function combine_real_imag_to_B!(B, BRk, BIk)
-    kernel_map!(_combine_components, B, BRk, BIk)
-    return B
-end
-
 """Kernel rule for the stage-level dealiasing mask `L` (`nothing` keeps all)."""
 _stage_mask(L, array) = kernel_mask(L, array, KeepAllModes())
 
@@ -318,9 +282,11 @@ simulation; `step!` reuses it on every later step.
 A step computes its stage diagnostics (ψ, velocities, A) in the model's own
 diagnostic fields, which the end of the step recomputes from the new `q` and
 `B`. The second-stage tendencies are formed in scratch buffers and enter the
-update directly, which writes `q` and `B` in place. Until that final kernel
-`q` and `B` are only read, so a step that throws leaves them unchanged (the
-diagnostic fields may then hold stage values).
+update directly, which writes `q` and `B` in place. Before that final kernel
+the only change to them is the projection of `B` at the start of a step
+(its depth mean and, for nonlinear dynamics, its dealiased modes are
+removed), so a step that throws leaves `q` and the projected `B` as they
+were (the diagnostic fields may then hold stage values).
 
 Pass the model's runtime geometry as `G` to tie the workspace to that model:
 `step!` then replaces it rather than reuse it for a different model, even one

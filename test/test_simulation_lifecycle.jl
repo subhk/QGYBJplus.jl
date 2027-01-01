@@ -132,8 +132,10 @@ using QGYBJplus
             diagnostics=false,
             verbose=false,
         )
+        # A non-finite initial state is rejected before the run starts, so
+        # nothing is written and the simulation can run once it is repaired.
         @test_throws ErrorException run!(nonfinite_simulation)
-        @test nonfinite_simulation.state == Failed
+        @test nonfinite_simulation.state == Ready
         @test particles.x == initial_x
         @test particles.y == initial_y
         @test particles.z == initial_z

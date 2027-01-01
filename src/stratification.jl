@@ -32,24 +32,65 @@ abstract type StratificationProfile{T} end
 
 Constant buoyancy frequency `N0`: N² = N0² at every depth.
 """
-struct ConstantN{T} <: StratificationProfile{T}
+struct ConstantN{T<:AbstractFloat} <: StratificationProfile{T}
     N0::T
+    function ConstantN{T}(N0::Real) where {T<:AbstractFloat}
+        _check_profile_parameters(:ConstantN; positive=(; N0))
+        return new{T}(N0)
+    end
 end
+ConstantN(N0::Real) = ConstantN{float(typeof(N0))}(N0)
+
+"""
+Error unless the `positive` parameters of a profile are finite and positive,
+the `nonnegative` ones finite and not negative, and the `finite` ones finite.
+"""
+function _check_profile_parameters(profile::Symbol; positive=(;), nonnegative=(;),
+                                   finite=(;))
+    for (name, value) in pairs(positive)
+        isfinite(value) && value > 0 || throw(ArgumentError(
+            "$profile: $name must be finite and positive (got $value)"))
+    end
+    for (name, value) in pairs(nonnegative)
+        isfinite(value) && value >= 0 || throw(ArgumentError(
+            "$profile: $name must be finite and not negative (got $value)"))
+    end
+    for (name, value) in pairs(finite)
+        isfinite(value) || throw(ArgumentError(
+            "$profile: $name must be finite (got $value)"))
+    end
+    return nothing
+end
+
+"""Floating-point type that holds all of a profile's parameters."""
+_profile_precision(parameters::Real...) = float(promote_type(map(typeof, parameters)...))
 
 """
     SkewedGaussian{T}(N02, N12, sigma, z0, alpha) <: StratificationProfile{T}
 
-The stratification of the original Fortran test cases: a pycnocline of peak
-N² `N12` above the background `N02`, centred at the depth `z0` below the
-surface, with width `sigma` and skewness `alpha` (see [`evaluate_N2`](@ref)).
+The form of stratification used by the original Fortran test cases: a
+pycnocline of peak N² `N12` above the background `N02`, centred at the depth
+`z0` below the surface, with width `sigma` and skewness `alpha` (see
+[`evaluate_N2`](@ref)). `z0` is a depth, positive downward from the lid, and
+a positive `alpha` skews the pycnocline toward greater depth: parameters
+written for a height above the bottom need `z0 → Lz - z0` and
+`alpha → -alpha`. `N02` and `sigma` must be positive and `N12` not negative.
 """
-struct SkewedGaussian{T} <: StratificationProfile{T}
+struct SkewedGaussian{T<:AbstractFloat} <: StratificationProfile{T}
     N02::T    # Background N²
     N12::T    # Peak amplitude
     sigma::T  # Width parameter
     z0::T     # Center depth (positive below surface)
     alpha::T  # Skewness parameter
+    function SkewedGaussian{T}(N02::Real, N12::Real, sigma::Real, z0::Real,
+                               alpha::Real) where {T<:AbstractFloat}
+        _check_profile_parameters(:SkewedGaussian; positive=(; N02, sigma),
+                                  nonnegative=(; N12), finite=(; z0, alpha))
+        return new{T}(N02, N12, sigma, z0, alpha)
+    end
 end
+SkewedGaussian(parameters::Vararg{Real, 5}) =
+    SkewedGaussian{_profile_precision(parameters...)}(parameters...)
 
 """
     TanhProfile{T}(N_upper, N_lower, z_pycno, width) <: StratificationProfile{T}
@@ -58,12 +99,20 @@ A pycnocline: N changes from `N_upper` near the surface to `N_lower` at depth
 across the depth `z_pycno` below the surface, over `width`,
 `N(d) = N_upper + (N_lower - N_upper)(1 + tanh((d - z_pycno)/width))/2`.
 """
-struct TanhProfile{T} <: StratificationProfile{T}
+struct TanhProfile{T<:AbstractFloat} <: StratificationProfile{T}
     N_upper::T    # Upper ocean N
     N_lower::T   # Deep ocean N
     z_pycno::T    # Pycnocline depth (positive below surface)
     width::T     # Transition width
+    function TanhProfile{T}(N_upper::Real, N_lower::Real, z_pycno::Real,
+                            width::Real) where {T<:AbstractFloat}
+        _check_profile_parameters(:TanhProfile; positive=(; N_upper, N_lower, width),
+                                  finite=(; z_pycno))
+        return new{T}(N_upper, N_lower, z_pycno, width)
+    end
 end
+TanhProfile(parameters::Vararg{Real, 4}) =
+    TanhProfile{_profile_precision(parameters...)}(parameters...)
 
 """
     ExponentialProfile{T}(N_surface, scale_height, N_deep) <: StratificationProfile{T}
@@ -71,11 +120,19 @@ end
 N decaying from `N_surface` at the surface toward `N_deep` over the depth
 scale `scale_height`, `N(d) = N_deep + (N_surface - N_deep) exp(-d/scale_height)`.
 """
-struct ExponentialProfile{T} <: StratificationProfile{T}
+struct ExponentialProfile{T<:AbstractFloat} <: StratificationProfile{T}
     N_surface::T   # Surface N
     scale_height::T # e-folding scale
     N_deep::T      # Deep value
+    function ExponentialProfile{T}(N_surface::Real, scale_height::Real,
+                                   N_deep::Real) where {T<:AbstractFloat}
+        _check_profile_parameters(:ExponentialProfile;
+                                  positive=(; N_surface, scale_height, N_deep))
+        return new{T}(N_surface, scale_height, N_deep)
+    end
 end
+ExponentialProfile(parameters::Vararg{Real, 3}) =
+    ExponentialProfile{_profile_precision(parameters...)}(parameters...)
 
 """
     PiecewiseProfile(z_interfaces, N_values)
@@ -98,6 +155,9 @@ struct PiecewiseProfile{T} <: StratificationProfile{T}
             "and $(length(N_values)) values)"))
         all(>(0), diff(z_interfaces)) || throw(ArgumentError(
             "the interface depths of a piecewise profile must increase strictly"))
+        # N is squared, so a negative value would pass for its magnitude.
+        all(value -> isfinite(value) && value >= 0, N_values) || throw(ArgumentError(
+            "the N values of a piecewise profile must be finite and not negative"))
         return new{T}(z_interfaces, N_values)
     end
 end
@@ -254,12 +314,13 @@ end
 Evaluate N² for an analytical profile.
 """
 function evaluate_N2(profile::AnalyticalProfile{T}, z::Real) where T
-    val = profile.N_func(z)
-    if profile.is_N2
-        return max(T(val), zero(T))
-    else
-        return max(T(val)^2, zero(T))
-    end
+    val = T(profile.N_func(z))
+    # N is squared, so a negative value would pass for its magnitude.
+    profile.is_N2 || !(val < 0) || throw(ArgumentError(
+        "negative analytical buoyancy frequency N=$val at z=$z"))
+    N² = profile.is_N2 ? val : val^2
+    isfinite(N²) || throw(ArgumentError("non-finite analytical stratification at z=$z"))
+    return max(N², zero(T))
 end
 
 """
@@ -461,74 +522,7 @@ end
 _warn_uncovered_depths(profile::StratificationProfile, grid) = nothing
 
 """
-    create_standard_profiles(Lz::Real)
-
-Create some standard stratification profiles for testing.
-
-# Arguments
-- `Lz`: Domain depth in meters (REQUIRED, z ∈ [-Lz, 0])
-
-# Returns
-Dictionary of standard stratification profiles with keys:
-- `:constant`: Constant N² = 1.0
-- `:strong`: Strong stratification N² = 5.0
-- `:weak`: Weak stratification N² = 0.2
-- `:pycnocline`: Tanh profile (pycnocline-like)
-- `:ocean`: Exponential profile (ocean-like)
-- `:two_layer`: Piecewise two-layer profile
-"""
-function create_standard_profiles(Lz::Real)
-    T = Float64
-
-    profiles = Dict{Symbol, StratificationProfile{T}}()
-
-    # Constant stratification
-    profiles[:constant] = ConstantN{T}(1.0)
-
-    # Strong stratification
-    profiles[:strong] = ConstantN{T}(5.0)
-
-    # Weak stratification
-    profiles[:weak] = ConstantN{T}(0.2)
-
-    # Pycnocline-like (depths scaled by Lz)
-    profiles[:pycnocline] = TanhProfile{T}(0.01, 0.025, 0.6 * Lz, 0.05 * Lz)
-
-    # Ocean-like (exponential, scale height relative to Lz)
-    profiles[:ocean] = ExponentialProfile{T}(0.02, 0.3 * Lz, 0.001)
-
-    # Two-layer (interfaces scaled by Lz)
-    profiles[:two_layer] = PiecewiseProfile{T}(
-        T[0.0, 0.5 * Lz, Lz],  # interfaces at surface, mid-depth, bottom
-        T[0.01, 0.03]          # N values
-    )
-
-    return profiles
-end
-
-"""
-    plot_stratification_profile(profile::StratificationProfile, Lz::Real; nz::Int=100)
-
-Generate data for plotting stratification profile.
-
-# Arguments
-- `profile`: Stratification profile to plot
-- `Lz`: Domain depth in meters (REQUIRED, z ∈ [-Lz, 0])
-- `nz`: Number of points for plotting (default: 100)
-
-# Returns
-Tuple of (z_vals, N2_vals, N_vals) for plotting
-"""
-function plot_stratification_profile(profile::StratificationProfile{T}, Lz::Real; nz::Int=100) where T
-    z_vals = LinRange(-Lz, 0, nz)
-    N2_vals = [evaluate_N2(profile, z) for z in z_vals]
-    N_vals = sqrt.(N2_vals)
-
-    return collect(z_vals), N2_vals, N_vals
-end
-
-"""
-    validate_stratification(N2_profile::Vector) -> (errors, warnings)
+    validate_stratification(N2_profile::AbstractVector) -> (errors, warnings)
 
 Check a sampled N² profile, returning lists of messages. Errors: an empty
 profile, non-finite values, and N² ≤ 0 (unstable or neutral). Warnings:
@@ -536,7 +530,7 @@ N² above 100 or below 1e-6, which in s⁻² usually signals a units mistake
 (though abyssal N² can fall below 1e-6), and jumps between neighbouring
 values much larger than the profile's average change.
 """
-function validate_stratification(N2_profile::Vector{T}) where T
+function validate_stratification(N2_profile::AbstractVector{T}) where {T<:Real}
     warnings = String[]
     errors = String[]
 
@@ -578,40 +572,4 @@ function validate_stratification(N2_profile::Vector{T}) where T
     end
     
     return errors, warnings
-end
-
-"""
-    compute_deformation_radius(N2_profile::Vector, f0::Real, H::Real)
-
-Compute first baroclinic deformation radius.
-"""
-function compute_deformation_radius(N2_profile::Vector{T}, f0::Real, H::Real) where T
-    # Check for empty profile
-    length(N2_profile) > 0 || error("Empty N2_profile: cannot compute deformation radius")
-
-    # Compute N_avg as depth-weighted average
-    N_avg = sqrt(sum(N2_profile) / length(N2_profile))
-    
-    # First baroclinic deformation radius
-    Ld = N_avg * H / (π * abs(f0))
-    
-    return Ld
-end
-
-"""
-    adjust_stratification_for_domain!(N2_profile::Vector, target_Ld::Real, f0::Real, H::Real)
-
-Adjust stratification to achieve target deformation radius.
-"""
-function adjust_stratification_for_domain!(N2_profile::Vector{T}, target_Ld::Real, f0::Real, H::Real) where T
-    current_Ld = compute_deformation_radius(N2_profile, f0, H)
-    
-    if current_Ld > 0
-        scale_factor = (target_Ld / current_Ld)^2
-        N2_profile .*= scale_factor
-        
-        @info "Stratification adjusted: Ld = $current_Ld → $target_Ld (scale = $scale_factor)"
-    end
-    
-    return N2_profile
 end

@@ -91,7 +91,7 @@ closure = HorizontalHyperdiffusivity(
 ```
 
 Pass `inviscid=Inviscid()` to run without horizontal damping deliberately.
-Before version 2.1 the default was `HorizontalHyperdiffusivity()`, whose
+In earlier versions the default was `HorizontalHyperdiffusivity()`, whose
 fixed coefficients damped nothing on dimensional grids and far too much on a
 2π domain; pass it explicitly to reproduce older runs.
 

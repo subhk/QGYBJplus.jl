@@ -226,3 +226,39 @@ end
         @test physical_field(model.fields.B) ≈ B .- 1 rtol=1e-5
     end
 end
+
+@testset "Setting the waves alone keeps the flow's potential vorticity" begin
+    # A wave-only call rebuilt q from ψ by the default :qg rule, which added
+    # the stretching term to a flow set with pv_method=:barotropic.
+    make_model() = QGYBJModel(;
+        grid=RectilinearGrid(size=(8, 8, 4), extent=(2π, 2π, 1.0)),
+        coriolis=FPlane(f=1.0), stratification=ConstantStratification(N²=1.0),
+        feedback=WaveMeanFeedback(), verbose=false)
+    ψ(x, y, z) = sin(x) * cos(y) * cos(π * z)
+    packet = (; amplitude=1e-2, kx=1, ky=1, sigma_k=1.0)
+
+    model = make_model()
+    set!(model; ψ, pv_method=:barotropic)
+    balanced = Array(model.fields.q)
+    psi = Array(model.fields.psi)
+    set_wave_packet!(model; packet...)
+    waves_only = make_model()
+    set_wave_packet!(waves_only; packet...)
+    wave_pv = Array(waves_only.fields.q)
+    @test maximum(abs, wave_pv) > 0
+    @test Array(model.fields.q) ≈ balanced .+ wave_pv
+    @test Array(model.fields.psi) == psi
+    # A second envelope replaces the wave part rather than adding to it.
+    set_wave_packet!(model; packet...)
+    @test Array(model.fields.q) ≈ balanced .+ wave_pv
+
+    # A rule given with the waves rebuilds q from ψ by it, as before.
+    rebuilt = make_model()
+    set!(rebuilt; ψ, pv_method=:barotropic)
+    set_wave_packet!(rebuilt; packet..., pv_method=:qg)
+    stretched = make_model()
+    set!(stretched; ψ, pv_method=:qg)
+    set_wave_packet!(stretched; packet...)
+    @test Array(rebuilt.fields.q) ≈ Array(stretched.fields.q)
+    @test !(Array(rebuilt.fields.q) ≈ Array(model.fields.q))
+end

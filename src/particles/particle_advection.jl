@@ -22,7 +22,10 @@ like the model's ETD-RK2 flow.
 
 Vertically, the velocity columns are mirrored at the lid and the bottom, where
 the horizontal velocity has zero vertical derivative, so the interpolation is
-smooth at every depth. Horizontal boundaries are periodic.
+smooth at every depth. Horizontal boundaries are periodic, and positions are
+kept wrapped into the domain, with each particle's boundary crossings counted
+(`wraps_x`, `wraps_y`) for the unwrapped positions in its output; a direction with `periodic_x=false` or
+`periodic_y=false` holds particles at the edge of the domain instead.
 
 A positive `particle_advec_time` delays the release of the particles. It is
 compared with the simulation time passed as `current_time`.
@@ -105,7 +108,8 @@ stored in precision `T`. `nx_particles` and `ny_particles` default to 10.
 Particles move with the horizontal velocity and keep their depth.
 
 `particle_advec_time` delays the release until the simulation time reaches
-it; once released, particles keep moving in later runs. It and
+it: particles released part way through a step move over the rest of that
+step. Once released, particles keep moving in later runs. It and
 `save_interval` are times, kept in `Float64` whatever `T` is.
 
 `integration_method` selects the trajectory integrator: `:euler`, `:rk2`
@@ -291,6 +295,14 @@ mutable struct ParticleState{T<:AbstractFloat}
     id_history::Vector{Vector{Int}}
     time_history::Vector{Float64}
 
+    # Net crossings of the periodic boundaries since the particles were
+    # placed: a particle's continuous trajectory is at `x + wraps_x * Lx` and
+    # `y + wraps_y * Ly`, while `x` and `y` stay wrapped into the domain.
+    wraps_x::AbstractVector{Int32}
+    wraps_y::AbstractVector{Int32}
+    wraps_x_history::Vector{Vector{Int32}}
+    wraps_y_history::Vector{Vector{Int32}}
+
     function ParticleState{T}(np::Int) where T
         ids = collect(1:np)
         new{T}(
@@ -298,7 +310,8 @@ mutable struct ParticleState{T<:AbstractFloat}
             ids,
             Vector{T}(undef, np), Vector{T}(undef, np),
             0.0, np,
-            Vector{T}[], Vector{T}[], Vector{T}[], Vector{Int}[], Float64[]
+            Vector{T}[], Vector{T}[], Vector{T}[], Vector{Int}[], Float64[],
+            zeros(Int32, np), zeros(Int32, np), Vector{Int32}[], Vector{Int32}[]
         )
     end
 end
@@ -443,6 +456,13 @@ function _place_on_architecture!(particles::ParticleState, architecture)
     particles.z = on_architecture(architecture, particles.z)
     particles.u = on_architecture(architecture, particles.u)
     particles.v = on_architecture(architecture, particles.v)
+    # A population resized since its wrap counts were made starts from zero.
+    length(particles.wraps_x) == length(particles.x) ||
+        (particles.wraps_x = zeros(Int32, length(particles.x)))
+    length(particles.wraps_y) == length(particles.y) ||
+        (particles.wraps_y = zeros(Int32, length(particles.y)))
+    particles.wraps_x = on_architecture(architecture, particles.wraps_x)
+    particles.wraps_y = on_architecture(architecture, particles.wraps_y)
     return particles
 end
 
@@ -467,6 +487,13 @@ coordinate, negative below a lid at z = 0, not a depth.
 """
 function initialize_particles!(tracker::ParticleTracker{T},
                               config::ParticleConfig{T}) where T
+    # Particles of a row or column share its position only when it has one.
+    (config.nx_particles == 1 || config.x_max > config.x_min) || throw(ArgumentError(
+        "nx_particles = $(config.nx_particles) particles need x_max above " *
+        "x_min; they would all be at x = $(config.x_min)"))
+    (config.ny_particles == 1 || config.y_max > config.y_min) || throw(ArgumentError(
+        "ny_particles = $(config.ny_particles) particles need y_max above " *
+        "y_min; they would all be at y = $(config.y_min)"))
     particles = ParticleState{T}(config.nx_particles * config.ny_particles)
     initialize_particles_serial!(particles, config)
     return _finish_initialization!(tracker, particles, config)
@@ -480,10 +507,33 @@ function initialize_particles!(tracker::ParticleTracker{T},
     return _finish_initialization!(tracker, particles, basic)
 end
 
+function _wrap_initial_positions!(positions, wraps, origin, extent)
+    T = eltype(positions)
+    for p in eachindex(positions)
+        placed = positions[p]
+        wrapped = T(origin) + _periodic_offset(placed, T(origin), T(extent))
+        wraps[p] = round(Int32, (placed - wrapped) / T(extent))
+        positions[p] = wrapped
+    end
+    return positions
+end
+
 """Validate and prepare a new population before replacing the tracker's state."""
 function _finish_initialization!(tracker::ParticleTracker{T}, particles::ParticleState{T},
                                  config::ParticleConfig{T}) where T
     _check_particle_positions(tracker, particles, config)
+    # New particles have crossed no boundary. One placed outside a periodic
+    # domain is stored at its wrapped position, as after any step, with the
+    # periods taken off counted so that its unwrapped position is where it
+    # was placed.
+    particles.wraps_x = zeros(Int32, length(particles.x))
+    particles.wraps_y = zeros(Int32, length(particles.y))
+    config.periodic_x &&
+        _wrap_initial_positions!(particles.x, particles.wraps_x, tracker.x0, tracker.Lx)
+    config.periodic_y &&
+        _wrap_initial_positions!(particles.y, particles.wraps_y, tracker.y0, tracker.Ly)
+    empty!(particles.wraps_x_history)
+    empty!(particles.wraps_y_history)
     isfinite(config.save_interval) && _push_particle_history!(particles)
     _place_on_architecture!(particles, tracker.architecture)
 
@@ -494,6 +544,9 @@ function _finish_initialization!(tracker::ParticleTracker{T}, particles::Particl
     state.x_history, state.y_history, state.z_history =
         particles.x_history, particles.y_history, particles.z_history
     state.id_history, state.time_history = particles.id_history, particles.time_history
+    state.wraps_x, state.wraps_y = particles.wraps_x, particles.wraps_y
+    state.wraps_x_history, state.wraps_y_history =
+        particles.wraps_x_history, particles.wraps_y_history
 
     tracker.config = config
     tracker.save_counter = length(particles.time_history)
@@ -663,14 +716,28 @@ function advect_particles!(tracker::ParticleTracker{T},
     tracker.time_step = step
 
     if !_released(tracker, t0)
-        # Not yet released. If the particles are released at t1, keep this
-        # end-of-step velocity as the start of the next step, and store each
-        # particle's velocity at t1, as a run that starts at t1 does.
+        # Not yet released. If the particles are released by t1, keep this
+        # end-of-step velocity as the start of the next step. Particles
+        # released within the step move over the rest of it, from
+        # `particle_advec_time` to t1; those released at t1 only take their
+        # velocity there, as a run that starts at t1 does.
         if _released(tracker, t1)
             update_velocity_fields!(tracker, state, grid; time=t1, as_stepped,
                                     velocity_options...)
-            _store_particle_velocities!(tracker, t1)
+            release = max(t0, Float64(tracker.config.particle_advec_time))
+            if t1 - release > 1e-6 * step
+                previous = tracker.previous
+                previous.valid = previous.valid && _same_time(previous.time, t0, step)
+                _advance_particles!(tracker, release, t1 - release)
+            else
+                _store_particle_velocities!(tracker, t1)
+            end
             tracker.released = true
+        elseif _released(tracker, t1 + step)
+            # The next step releases the particles, perhaps part way through:
+            # keep the velocity at its start for the interpolation in time.
+            update_velocity_fields!(tracker, state, grid; time=t1, as_stepped,
+                                    velocity_options...)
         end
         particles.time = t1
         should_save_particles(tracker) && save_particle_state!(tracker)
@@ -734,6 +801,7 @@ function _advance_particles!(tracker::ParticleTracker{T}, t0, dt) where T
     integrator = Val(tracker.config.integration_method)
     launch!(_advect_particles_kernel!, particles.x, (particles.np,),
             particles.x, particles.y, particles.z, particles.u, particles.v,
+            particles.wraps_x, particles.wraps_y,
             _velocity_arguments(tracker, t0, dt), integrator, T(dt))
     return tracker
 end
@@ -788,11 +856,13 @@ function update_velocity_fields!(tracker::ParticleTracker{T},
     if model !== nothing && state === getproperty(model, :fields)
         # A step leaves this velocity in the model's fields; only a run can
         # tell that nothing has written to them since.
+        # Only u and v are needed: a vertical velocity the caller diagnosed
+        # is left as it is.
         as_stepped && _PARENT._fields_as_stepped(model) ||
-            compute_velocities!(model; compute_w=false)
+            compute_velocities!(model; compute_w=nothing)
     else
         compute_velocities!(state, grid; plans=tracker.plans, f, N2,
-                            compute_w=false, N2_profile, N2_face_profile,
+                            compute_w=nothing, N2_profile, N2_face_profile,
                             workspace)
     end
     instantaneous = config.wave_motion === :instantaneous
@@ -888,7 +958,11 @@ function _velocity_arguments(tracker::ParticleTracker{T}, t_ref, step=0.0) where
             grid_info=(dx=tracker.dx, dy=tracker.dy, dz=tracker.dz,
                        Lx=tracker.Lx, Ly=tracker.Ly, Lz=tracker.Lz,
                        z_min=z_min, z_max=z_max, z0=z_min + tracker.dz / 2),
-            boundaries=(periodic_x=config.periodic_x, periodic_y=config.periodic_y),
+            # The model's fields are periodic whatever the particles do at the
+            # edge of the domain, so the stencil always wraps; `walls` says
+            # where a particle is held at the edge instead of wrapped.
+            boundaries=(periodic_x=true, periodic_y=true),
+            walls=(x=!config.periodic_x, y=!config.periodic_y),
             x0=tracker.x0, y0=tracker.y0)
 end
 
@@ -967,25 +1041,34 @@ end
 @inline function _horizontal_boundaries(x, y, velocity)
     x0, y0 = velocity.x0, velocity.y0
     Lx, Ly = velocity.grid_info.Lx, velocity.grid_info.Ly
-    x = velocity.boundaries.periodic_x ? x0 + _periodic_offset(x, x0, Lx) :
-                                         clamp(x, x0, x0 + Lx)
-    y = velocity.boundaries.periodic_y ? y0 + _periodic_offset(y, y0, Ly) :
-                                         clamp(y, y0, y0 + Ly)
+    x = velocity.walls.x ? clamp(x, x0, x0 + Lx) : x0 + _periodic_offset(x, x0, Lx)
+    y = velocity.walls.y ? clamp(y, y0, y0 + Ly) : y0 + _periodic_offset(y, y0, Ly)
     return x, y
 end
 
 # Each work item moves one particle over the step [t_ref, t_ref + dt] of
 # `velocity`; z is read only, since particles keep their depth.
-@kernel function _advect_particles_kernel!(x, y, @Const(z), u, v, velocity,
-                                           integrator, dt)
+@kernel function _advect_particles_kernel!(x, y, @Const(z), u, v, wraps_x, wraps_y,
+                                           velocity, integrator, dt)
     p = @index(Global, Linear)
     @inbounds begin
         zp = z[p]
-        xp, yp = _integrate(integrator, x[p], y[p], zp, dt, velocity)
-        xp, yp = _horizontal_boundaries(xp, yp, velocity)
+        xf, yf = _integrate(integrator, x[p], y[p], zp, dt, velocity)
+        xp, yp = _horizontal_boundaries(xf, yf, velocity)
         x[p] = xp
         y[p] = yp
-        u[p], v[p] = _particle_velocity(xp, yp, zp, one(dt), velocity)
+        # Whole periods taken off by the wrapping, for the unwrapped position.
+        # `unsafe_trunc` so that a non-finite position cannot throw in a kernel
+        # (its interpolated velocity is NaN, see `_interpolate_stencil`).
+        velocity.walls.x || (wraps_x[p] +=
+            unsafe_trunc(Int32, round((xf - xp) / velocity.grid_info.Lx)))
+        velocity.walls.y || (wraps_y[p] +=
+            unsafe_trunc(Int32, round((yf - yp) / velocity.grid_info.Ly)))
+        up, vp = _particle_velocity(xp, yp, zp, one(dt), velocity)
+        # A particle held at a wall does not move through it: its recorded
+        # velocity has no component into the wall.
+        u[p] = velocity.walls.x && xp != xf ? zero(up) : up
+        v[p] = velocity.walls.y && yp != yf ? zero(vp) : vp
     end
 end
 
@@ -1033,6 +1116,8 @@ function save_particle_state!(tracker::ParticleTracker{T}) where T
             empty!(particles.z_history)
             empty!(particles.id_history)
             empty!(particles.time_history)
+            empty!(particles.wraps_x_history)
+            empty!(particles.wraps_y_history)
             
             tracker.output_file_sequence += 1
         else
@@ -1062,6 +1147,8 @@ function _push_particle_history!(particles::ParticleState)
     push!(particles.z_history, Array(particles.z))
     push!(particles.id_history, copy(particles.id))
     push!(particles.time_history, particles.time)
+    push!(particles.wraps_x_history, Array(particles.wraps_x))
+    push!(particles.wraps_y_history, Array(particles.wraps_y))
     return particles
 end
 
@@ -1083,7 +1170,8 @@ end
 Save current trajectory history to a sequentially numbered file and prepare for next segment.
 Used internally by save_particle_state! when auto_split_files is enabled.
 """
-function split_and_save_trajectory_segment!(tracker::ParticleTracker{T}) where T
+function split_and_save_trajectory_segment!(tracker::ParticleTracker{T};
+                                            extra_metadata::AbstractDict=Dict()) where T
     if isempty(tracker.particles.time_history)
         return tracker
     end
@@ -1106,7 +1194,7 @@ function split_and_save_trajectory_segment!(tracker::ParticleTracker{T}) where T
     println("  Points: $n_points / $(tracker.config.max_save_points) (max)")
     
     # Create metadata for this segment
-    metadata = Dict(
+    metadata = Dict{Any, Any}(
         "segment_number" => tracker.output_file_sequence,
         "start_time" => start_time,
         "end_time" => end_time,
@@ -1114,11 +1202,13 @@ function split_and_save_trajectory_segment!(tracker::ParticleTracker{T}) where T
         "max_points_per_file" => tracker.config.max_save_points,
         "auto_split_enabled" => true
     )
+    merge!(metadata, extra_metadata)
     
     # ParticleIO is included after this module, so resolve its exported writer
     # from the parent at call time instead of capturing an undefined binding.
     writer = getfield(_PARENT, :write_particle_trajectories)
-    writer(filename, tracker; metadata=metadata)
+    # `enable_auto_file_splitting!` checked that the series' names are free.
+    writer(filename, tracker; metadata=metadata, overwrite=true)
     println("  ✅ Successfully saved segment $(tracker.output_file_sequence)")
     
     return tracker
@@ -1140,8 +1230,22 @@ function should_save_particles(tracker::ParticleTracker)
                              tracker.time_step)
 end
 
+"""The files `base.nc` and `base_part<n>.nc` of a split series that exist."""
+function _existing_segment_files(base_filename::AbstractString)
+    directory = dirname(abspath(base_filename))
+    isdir(directory) || return String[]
+    base = basename(base_filename)
+    is_segment(name) = name == "$base.nc" ||
+        (startswith(name, "$(base)_part") && endswith(name, ".nc") &&
+         all(isdigit, chop(name; head=length(base) + 5, tail=3)) &&
+         length(name) > length(base) + 8)
+    return [joinpath(directory, name) for name in readdir(directory)
+            if is_segment(name) && isfile(joinpath(directory, name))]
+end
+
 """
-    enable_auto_file_splitting!(tracker, base_filename; max_points_per_file=1000)
+    enable_auto_file_splitting!(tracker, base_filename; max_points_per_file=1000,
+                                overwrite=false)
 
 Enable automatic file splitting for long particle trajectories.
 
@@ -1154,6 +1258,8 @@ Parameters:
 - tracker: ParticleTracker instance
 - base_filename: Base name for output files (without .nc extension)
 - max_points_per_file: Maximum trajectory points per file (default: 1000)
+- overwrite: remove the files of an earlier series with this base name
+  instead of raising an error (default: false)
 
 Files created:
 - "base_filename.nc" (first segment)
@@ -1177,12 +1283,23 @@ finalize_trajectory_files!(simulation.model.particles)
 ```
 """
 function enable_auto_file_splitting!(tracker::ParticleTracker{T}, base_filename::String;
-                                     max_points_per_file::Int=1000) where T
+                                     max_points_per_file::Int=1000,
+                                     overwrite::Bool=false) where T
     max_points_per_file > 0 ||
         throw(ArgumentError("max_points_per_file must be positive"))
     isfinite(tracker.config.save_interval) || throw(ArgumentError(
         "file splitting needs a tracker that keeps a history: give its " *
         "configuration a finite save_interval"))
+    # Segments of an earlier series with this name would be replaced one by
+    # one, and those past this run's last segment would be left among them.
+    existing = _existing_segment_files(base_filename)
+    if !isempty(existing)
+        overwrite || throw(ArgumentError(
+            "trajectory files of $base_filename already exist " *
+            "($(join(basename.(existing), ", "))); choose another base name " *
+            "or pass overwrite=true to remove them"))
+        foreach(rm, existing)
+    end
 
     # Update tracker configuration
     tracker.base_output_filename = base_filename
@@ -1229,7 +1346,8 @@ end
 Save final trajectory segment for auto-splitting trackers.
 
 Call this at the end of long simulations to ensure the final trajectory 
-segment is saved to file.
+segment is saved to file. `final_metadata` is added to that file's global
+attributes.
 """
 function finalize_trajectory_files!(tracker::ParticleTracker; final_metadata::Dict=Dict())
     if !_splits_files(tracker) || isempty(tracker.particles.time_history)
@@ -1239,7 +1357,7 @@ function finalize_trajectory_files!(tracker::ParticleTracker; final_metadata::Di
     println("Finalizing trajectory files...")
     
     # Save final segment
-    split_and_save_trajectory_segment!(tracker)
+    split_and_save_trajectory_segment!(tracker; extra_metadata=final_metadata)
     
     total_files = tracker.output_file_sequence + 1
     total_points = tracker.save_counter

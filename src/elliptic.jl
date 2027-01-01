@@ -290,8 +290,9 @@ PHYSICS:
 where a_ell = f²/N² is the "elliptic coefficient" that varies with
 stratification.
 
-The discrete equation for interior points is:
-    (a[k]/dz²)(ψ[k+1] - 2ψ[k] + ψ[k-1]) - kₕ² ψ[k] = q[k]
+The discrete equation for interior points is in flux form, with a[k] on the
+face above level k:
+    (a[k](ψ[k+1] - ψ[k]) - a[k-1](ψ[k] - ψ[k-1]))/dz² - kₕ² ψ[k] = q[k]
 
 with Neumann BCs (ψ_z = 0) modifying the boundary stencils.
 ================================================================================
@@ -498,7 +499,8 @@ With `nz = 1` a singular column is set to zero, with a warning
 when its right-hand side is nonzero.
 
 # Fortran Correspondence
-This matches `helmholtzdouble` in elliptic.f90 exactly.
+This follows `helmholtzdouble` in elliptic.f90, with pivoting and the
+singular-column handling described above added.
 """
 function invert_helmholtz!(dstk, rhs, G::RuntimeGeometry;
                            a::AbstractVector,
@@ -737,69 +739,9 @@ Steps:
 1. Forward sweep: eliminate lower diagonal
 2. Back substitution: solve for x from bottom to top
 
-The kernels above run this per column on the device; `thomas_solve!` below is
-the same algorithm for a single host vector system.
+The kernels above run this per column on the device.
 ================================================================================
 =#
-
-"""
-    thomas_solve!(x, dl, d, du, b)
-
-In-place Thomas algorithm for solving tridiagonal systems Ax = b.
-
-# Arguments
-- `x`: Solution vector (modified in place)
-- `dl`: Lower diagonal (length n, dl[1] unused)
-- `d`: Main diagonal (length n)
-- `du`: Upper diagonal (length n, du[n] unused)
-- `b`: Right-hand side (length n)
-
-# Complexity
-O(n) operations (vs O(n³) for general LU decomposition)
-"""
-thomas_solve!(x, dₗ, d, dᵤ, b) = thomas_solve!(x, dₗ, d, dᵤ, b, similar(dᵤ))
-
-"""
-    thomas_solve!(x, dₗ, d, dᵤ, b, c)
-
-Thomas algorithm with caller-supplied scratch. `c` is overwritten with the
-modified superdiagonal; it must be a distinct vector of the same length as `dᵤ`.
-"""
-function thomas_solve!(x, dₗ, d, dᵤ, b, c)
-    n = length(d)
-    length(c) == length(dᵤ) ||
-        throw(DimensionMismatch("Thomas scratch must match the superdiagonal"))
-
-    copyto!(c, dᵤ)
-    x .= b
-
-    # Singularity tolerance
-    tol = sqrt(eps(eltype(d)))
-
-    # Forward sweep
-    if abs(d[1]) < tol
-        error("Singular matrix in Thomas solver: d[1] ≈ 0 (|d[1]| = $(abs(d[1]))). " *
-              "This may indicate ill-conditioned elliptic problem from N²≈0 or degenerate wavenumber.")
-    end
-    c[1] /= d[1]
-    x[1] /= d[1]
-    @inbounds for i in 2:n
-        denom = d[i] - dₗ[i]*c[i-1]
-        if abs(denom) < tol
-            error("Singular matrix in Thomas solver at i=$i: |denom| = $(abs(denom)). " *
-                  "This may indicate ill-conditioned system from N²≈0 or unstable stratification.")
-        end
-        c[i] /= denom
-        x[i] = (x[i] - dₗ[i]*x[i-1]) / denom
-    end
-
-    # Back substitution
-    @inbounds for i in n-1:-1:1
-        x[i] -= c[i]*x[i+1]
-    end
-
-    return x
-end
 
 end # module
 

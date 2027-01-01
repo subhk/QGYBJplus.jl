@@ -41,6 +41,17 @@ using QGYBJplus
                                                 x = (-0.5, 0.5))
 end
 
+@testset "Vertical spacing is independent of the grid origin" begin
+    shifted = RectilinearGrid(Float32; size=(4,4,10), extent=(1,1,1),
+                              z=(1000.,1001.))
+    @test shifted.z[2] - shifted.z[1] != shifted.dz
+    @test QGYBJplus.vertical_spacing(QGYBJplus.RuntimeGeometry(shifted)) == shifted.dz
+    @test_throws ArgumentError RectilinearGrid(Float32; size=(4,4,32),
+        extent=(1,1,1), z=(1e6,1e6+1))
+    @test_throws ArgumentError RectilinearGrid(Float32; size=(4,4,4),
+        extent=(1,1,1e-60))
+end
+
 @testset "Typed physics components" begin
     @test_throws ArgumentError FPlane(f = 0)
     @test_throws ArgumentError ConstantStratification(N² = 0)

@@ -34,15 +34,8 @@ It combines differential vorticity advection with the Laplacian of buoyancy
 advection, and is strong near fronts and eddy boundaries. The discrete form
 makes w satisfy the model's own vorticity and buoyancy equations exactly.
 
-FIELD SLICING:
---------------
-Utility functions for extracting 2D slices from 3D spectral fields:
-- slice_horizontal: x-y plane at fixed z (good for surface fields)
-- slice_vertical_xz: x-z plane at fixed y (good for vertical structure)
-
-The omega RHS and the domain sums run on the fields' architecture. Slices and
-the per-mode spectral energy sums return host arrays and are evaluated on a
-host copy of their input.
+The omega RHS runs on the fields' architecture. The per-mode spectral energy
+sums are evaluated on a host copy of their input.
 
 FORTRAN CORRESPONDENCE:
 -----------------------
@@ -221,41 +214,16 @@ Energy measures for monitoring simulation health and physics.
 ================================================================================
 =#
 
-_real_square(x) = real(x)^2
+# The energies of a model, `flow_kinetic_energy(model)` and
+# `wave_energy(model)`, are defined with the model (see core/io.jl).
+function flow_kinetic_energy end
+function wave_energy end
 
 """Host Bool matrix for a diagnostic `Lmask` (`nothing` keeps every mode)."""
 _host_mask(::Nothing, nx, ny) = trues(nx, ny)
 _host_mask(mask::AbstractMatrix{Bool}, nx, ny) =
     (_check_mask_size(mask, nx, ny); on_host(mask))
 _host_mask(rule, nx, ny) = [keep_mode(rule, i, j) for i in 1:nx, j in 1:ny]
-
-"""
-    flow_kinetic_energy(u, v) -> KE
-
-Compute domain-integrated kinetic energy of the geostrophic flow (simple version).
-
-# Physical Background
-The kinetic energy of the balanced flow:
-
-    KE = (1/2) ∫∫∫ (u² + v²) dx dy dz
-
-This is a key diagnostic for:
-- Model stability (unbounded growth indicates numerical issues)
-- Energy conservation/dissipation rate
-- Turbulent cascade analysis
-
-# Returns
-Total kinetic energy (domain sum, not mean) in nondimensional units.
-
-# Note
-- This is NOT normalized by volume. For energy density, divide by nx×ny×nz.
-- For complex arrays only the real part contributes.
-- For energy with spectral dealiasing,
-  use `flow_kinetic_energy_spectral` instead.
-"""
-function flow_kinetic_energy(u, v)
-    return 0.5 * (sum(_real_square, u) + sum(_real_square, v))
-end
 
 """
     flow_kinetic_energy_spectral(uk, vk, G; Lmask=nothing) -> KE
@@ -310,161 +278,10 @@ function flow_potential_energy_spectral(bk, G::RuntimeGeometry, a_ell; Lmask=not
     return 0.5 * total / ((nx * ny)^2 * nz)
 end
 
-@kernel function _vertical_mean_energy_kernel!(WE, @Const(B), nz)
-    i, j = @index(Global, NTuple)
-    total = zero(eltype(WE))
-    for k in 1:nz
-        @inbounds total += abs2(B[k, i, j]) / 2
-    end
-    @inbounds WE[i, j] = total / nz
-end
-
-"""
-    wave_energy_vavg(B, G, plans) -> WE_ave::Array{Float64,2}
-
-Compute vertically-averaged wave energy density in physical space.
-
-# Physical Background
-The wave energy density based on envelope B:
-
-    WE(x,y,z) = (1/2) |B|²
-
-This function returns the vertical average:
-
-    WE_avg(x,y) = (1/nz) Σₖ WE(x,y,k)
-
-# Use Cases
-- Visualize horizontal wave energy distribution
-- Track wave energy concentration in eddies
-- Monitor wave-mean flow interaction regions
-
-# Algorithm
-1. Transform B to physical space
-2. Compute 0.5|B|² at each point
-3. Average over vertical levels
-
-# Returns
-Host `(nx, ny)` array of vertically-averaged wave energy density.
-"""
-function wave_energy_vavg(B, G::RuntimeGeometry, plans)
-    Br = _allocate_fft_dst(B, plans)
-    fft_backward!(Br, B, plans)
-    nz, nx, ny = size(Br)
-    WE = similar(Br, real(eltype(Br)), nx, ny)
-    launch!(_vertical_mean_energy_kernel!, Br, (nx, ny), WE, Br, nz)
-    return on_host(WE)
-end
-
-#=
-================================================================================
-                    FIELD SLICING UTILITIES
-================================================================================
-Extract 2D slices from 3D spectral fields for visualization.
-================================================================================
-=#
-
-"""
-    slice_horizontal(field, G, plans; k::Int) -> Array{Float64,2}
-
-Extract a horizontal (x-y) slice from a spectral 3D field.
-
-# Description
-Transforms a spectral field to physical space and extracts the horizontal
-slice at vertical index k.
-
-# Use Cases
-- Top-level plots (k=nz for closest to surface)
-- Deep field structure (k=1 for closest to bottom)
-- Vertical structure analysis at specific depths
-
-# Arguments
-- `field::Array{Complex,3}`: Spectral field (nz, nx, ny)
-- `G::RuntimeGeometry`: RuntimeGeometry structure
-- `plans`: FFT plans
-- `k::Int`: Vertical index for slice (1 ≤ k ≤ nz)
-
-# Returns
-Host `(nx, ny)` real array with values at z[k].
-"""
-function slice_horizontal(field, G::RuntimeGeometry, plans; k::Int)
-    Xr = _allocate_fft_dst(field, plans)
-    fft_backward!(Xr, field, plans)
-    nz = size(Xr, 1)
-    @assert 1 <= k <= nz "k=$k must be within range 1:$nz"
-    host = on_host(Xr)
-    return Float64[real(host[k, i, j]) for i in axes(host, 2), j in axes(host, 3)]
-end
-
-"""
-    slice_vertical_xz(field, G, plans; j::Int) -> Array{Float64,2}
-
-Extract a vertical (x-z) slice from a spectral 3D field at fixed y.
-
-# Description
-Transforms a spectral field to physical space and extracts the x-z
-slice at y-index j.
-
-# Use Cases
-- Vertical wave structure visualization
-- Eddy vertical extent analysis
-- Thermocline/pycnocline interaction studies
-
-# Arguments
-- `field::Array{Complex,3}`: Spectral field (nz, nx, ny)
-- `G::RuntimeGeometry`: RuntimeGeometry structure
-- `plans`: FFT plans
-- `j::Int`: Y-index for slice (1 ≤ j ≤ ny)
-
-# Returns
-Host `(nx, nz)` real array with values at y[j].
-"""
-function slice_vertical_xz(field, G::RuntimeGeometry, plans; j::Int)
-    Xr = _allocate_fft_dst(field, plans)
-    fft_backward!(Xr, field, plans)
-    ny = size(Xr, 3)
-    @assert 1 <= j <= ny "j=$j must be within range 1:$ny"
-    host = on_host(Xr)
-    return Float64[real(host[k, i, j]) for i in axes(host, 2), k in axes(host, 1)]
-end
-
-"""
-    wave_energy(B, A) -> (E_B, E_A)
-
-Compute domain-integrated wave energy from both B and A fields (simple version).
-
-# Physical Background
-Two measures of wave energy in the model:
-
-1. **Envelope energy** E_B = Σ |B|²
-   - Based on the evolved wave envelope
-   - Directly available from prognostic variable
-
-2. **Amplitude energy** E_A = Σ |A|²
-   - Based on the recovered wave amplitude
-   - More physically meaningful for wave energy flux
-
-# Use Cases
-- Monitor total wave energy conservation/dissipation
-- Compare E_B and E_A to verify B→A recovery
-- Track energy exchange with mean flow
-
-# Arguments
-- `B::Array{Complex,3}`: Wave envelope (spectral or physical)
-- `A::Array{Complex,3}`: Wave amplitude (spectral or physical)
-
-# Returns
-Tuple (E_B, E_A) of domain-summed squared magnitudes.
-
-# Note
-These are domain SUMS, not means. For energy density, divide by grid volume.
-"""
-wave_energy(B, A) = (sum(abs2, B), sum(abs2, A))
-
 end # module
 
 # Export basic diagnostics
-using .Diagnostics: omega_eqn_rhs!, wave_energy, flow_kinetic_energy, wave_energy_vavg
-using .Diagnostics: slice_horizontal, slice_vertical_xz
+using .Diagnostics: omega_eqn_rhs!, wave_energy, flow_kinetic_energy
 
 # Export spectral energy diagnostics (Fortran-compatible)
 using .Diagnostics: flow_kinetic_energy_spectral, flow_potential_energy_spectral

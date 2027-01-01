@@ -104,6 +104,14 @@ function _prepare_transform!(dst, src, P::Plans{F, B, T}) where {F, B, T}
     return dst
 end
 
+"""Error unless `src` fills `dst`: a smaller one would leave stale values in it."""
+function _check_transform_source(dst, src)
+    dst === src || size(src) == size(dst) || throw(DimensionMismatch(
+        "the transform's source has size $(size(src)); its destination has " *
+        "size $(size(dst))"))
+    return nothing
+end
+
 """
     fft_forward!(dst, src, P::Plans)
 

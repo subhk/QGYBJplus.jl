@@ -63,7 +63,8 @@ module YBJNormal
 
 using KernelAbstractions: @kernel, @index, @Const, get_backend
 using ..QGYBJplus: RuntimeGeometry, launch!, kernel_mask, keep_mode, on_backend,
-                   KeepAllModes, vertical_spacing, in_precision, _subtract_depth_mean!
+                   KeepAllModes, vertical_spacing, in_precision, _subtract_depth_mean!,
+                   plane_scratch
 
 """Kernel rule for a normal-YBJ `Lmask`: `nothing` keeps every mode."""
 _column_mask(Lmask, array) = kernel_mask(Lmask, array, KeepAllModes())
@@ -172,7 +173,8 @@ The component overload is retained for direct use and satisfies
 - `nBRk, nBIk, rBRk, rBIk`: Separate component spectra accepted by the
   compatibility overload
 - `Lmask`: Optional dealiasing mask
-- `workspace`: Unused; accepted for call-site compatibility
+- `workspace`: Optional model workspace. With one, the result is the
+  workspace's own plane, which the next call overwrites; without, a new array.
 
 # Returns
 2D complex array sigma(nx, ny) with the constraint values, on the same
@@ -189,7 +191,7 @@ function compute_sigma(f::Real, G::RuntimeGeometry, nBk, rBk;
     nz == G.nz || throw(DimensionMismatch("nBk has $nz levels; the grid has $(G.nz)"))
     size(rBk) == size(nBk) || throw(DimensionMismatch(
         "rBk has size $(size(rBk)); nBk has $(size(nBk))"))
-    σ = similar(nBk, eltype(nBk), nx, ny)
+    σ = plane_scratch(workspace, nBk)
     launch!(_sigma_kernel!, σ, (nx, ny), σ, nBk, rBk, G.kx, G.ky,
             _column_mask(Lmask, nBk), convert(real(eltype(σ)), f), nz)
     return σ
@@ -217,7 +219,7 @@ function compute_sigma(f::Real, G::RuntimeGeometry,
     nz == G.nz || throw(DimensionMismatch("nBRk has $nz levels; the grid has $(G.nz)"))
     all(array -> size(array) == size(nBRk), (nBIk, rBRk, rBIk)) ||
         throw(DimensionMismatch("the split spectra must have the same size"))
-    σ = similar(nBRk, eltype(nBRk), nx, ny)
+    σ = plane_scratch(workspace, nBRk)
     launch!(_split_sigma_kernel!, σ, (nx, ny), σ, nBRk, nBIk, rBRk, rBIk,
             G.kx, G.ky, _column_mask(Lmask, nBRk), convert(real(eltype(σ)), f), nz)
     return σ
@@ -366,10 +368,17 @@ function _check_recovery_sizes(A, C, sigma, G::RuntimeGeometry, envelopes...)
     return nothing
 end
 
-"""The N² profile of the recovery in precision `T`: unit N² when none fits."""
-_recovery_N²(N2_profile, nz, ::Type{T}) where T =
-    (N2_profile !== nothing && length(N2_profile) == nz) ?
-    in_precision(N2_profile, T) : ones(T, nz)
+"""
+The N² profile of the recovery in precision `T`: unit N² when none is given.
+A profile of the wrong length is an error rather than a silent unit N², which
+would recover an A wrong by a factor of N².
+"""
+function _recovery_N²(N2_profile, nz, ::Type{T}) where T
+    N2_profile === nothing && return ones(T, nz)
+    length(N2_profile) == nz || throw(DimensionMismatch(
+        "N2_profile has length $(length(N2_profile)); the grid has $nz levels"))
+    return in_precision(N2_profile, T)
+end
 
 """Envelope value used by the recovery: `B`, or `BR + i BI` for split spectra."""
 @inline _envelope_increment(B, ::Nothing, k, i, j) = @inbounds B[k, i, j]

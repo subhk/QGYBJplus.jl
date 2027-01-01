@@ -712,6 +712,25 @@ end
     @test 3.6 < ratio < 4.4
 end
 
+@testset "YBJ amplitude follows a new mean flow with existing waves" begin
+    grid = RectilinearGrid(size=(8, 8, 4), extent=(2π, 2π, 1.0))
+    for flow in (FixedFlow(), EvolvingFlow())
+        model = QGYBJModel(; grid, flow, coriolis=1., stratification=1.,
+                           formulation=YBJ(), verbose=false)
+        set!(model; waves=SurfaceWave(amplitude=1., scale=0.2))
+        for fields in ((ψ=(x,y,z) -> z*cos(x),),
+                       (ζ=(x,y,z) -> z*sin(x),),
+                       (ψ=[z*cos(y) for z in grid.z, x in grid.x, y in grid.y],))
+            before = copy(model.fields.A)
+            set!(model; fields...)
+            after = copy(model.fields.A)
+            @test maximum(abs, after - before) > 0.1
+            invert_B_to_A!(model)
+            @test model.fields.A ≈ after
+        end
+    end
+end
+
 @testset "The YBJ amplitude does not depend on a stale streamfunction" begin
     # The YBJ recovery of A uses the balanced flow. It read `fields.psi`,
     # which is not the flow of q after q is written to, so A, and the A of a
