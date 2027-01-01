@@ -100,6 +100,14 @@ function _check_transform_size(P::Plans{F, B, T}, array) where {F, B, T}
     return nothing
 end
 
+"""Error unless `src` fills `dst`: a smaller one would leave stale values in it."""
+function _check_transform_source(dst, src)
+    dst === src || size(src) == size(dst) || throw(DimensionMismatch(
+        "the transform's source has size $(size(src)); its destination has " *
+        "size $(size(dst))"))
+    return nothing
+end
+
 """
     fft_forward!(dst, src, P::Plans)
 
@@ -108,6 +116,7 @@ z-level and store it in `dst`. `dst` may be `src`.
 """
 function fft_forward!(dst, src, P::Plans)
     _check_transform_size(P, dst)
+    _check_transform_source(dst, src)
     dst === src || copyto!(dst, src)
     P.forward * dst
     return dst
@@ -127,6 +136,7 @@ store it in `dst`. `dst` may be `src`.
 """
 function fft_backward!(dst, src, P::Plans)
     _check_transform_size(P, dst)
+    _check_transform_source(dst, src)
     dst === src || copyto!(dst, src)
     P.backward * dst
     return dst

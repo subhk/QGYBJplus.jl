@@ -128,7 +128,11 @@ function _record_particle_velocity!(tracker::ParticleTracker,
     tracker === model.particles ||
         error("model particle ownership is inconsistent")
     time = _time_value(time)
-    UnifiedParticleAdvection._released(tracker, time) || return tracker
+    released = UnifiedParticleAdvection._released(tracker, time)
+    # Particles released within the first step move over the rest of it, from
+    # a velocity interpolated in time, which needs the one at its start.
+    released || UnifiedParticleAdvection._released(tracker, time + tracker.time_step) ||
+        return tracker
 
     context = _operator_context(model)
     (; fields, grid, plans, workspace, mask, a, N2, N2_face) = context
@@ -154,6 +158,7 @@ function _record_particle_velocity!(tracker::ParticleTracker,
     UnifiedParticleAdvection.update_velocity_fields!(tracker, state, grid;
         time, _particle_velocity_options(model)...)
 
+    released || return tracker
     UnifiedParticleAdvection._store_particle_velocities!(tracker, time)
     tracker.released = true
     return tracker
@@ -186,7 +191,11 @@ function _check_particle_output(simulation::Simulation)
         "give the new simulation a new ParticleOutputManager"))
     simulation.model.particles isa ParticleTracker || throw(ArgumentError(
         "particle output requires particles initialized on the model"))
-    manager.initialized || ParticleIO._check_existing_particle_files(manager)
+    if manager.initialized
+        ParticleIO._check_particle_format(manager)
+    else
+        ParticleIO._check_existing_particle_files(manager)
+    end
     return nothing
 end
 
@@ -199,9 +208,12 @@ function _prepare_particle_output!(simulation::Simulation)
         time = simulation.clock.time
         manager.last_save_iter = simulation.clock.iteration
         manager.last_save_time = time
-        manager.save_interval_time > 0 && (manager.next_save_time =
-            _next_deadline(time, manager.save_interval_time, _time_step(simulation)))
     end
+    # Also for a manager set up before the run, whose deadline counts from 0
+    # rather than from this run's clock.
+    manager.save_interval_time > 0 && (manager.next_save_time =
+        _next_deadline(simulation.clock.time, manager.save_interval_time,
+                       _time_step(simulation)))
     return simulation
 end
 

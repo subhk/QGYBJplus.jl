@@ -76,16 +76,15 @@ at the inertial frequency f.
 
 WAVE-INDUCED STOKES DRIFT:
 --------------------------
-Following Wagner & Young (2016) equations (3.17)-(3.18), the Stokes drift
-from near-inertial waves is computed from the wave velocity LA (not amplitude A):
+The model's balanced velocity is the Lagrangian mean. The Stokes drift of
+the near-inertial waves is subtracted from it to give the Eulerian mean
+(Eulerian mean = Lagrangian mean − Stokes drift). With M = A and
+s = x + iy, the horizontal drift Uˢ = uˢ + ivˢ follows from
 
-    u_S = (1/f₀) Im[(LA)* ∂(LA)/∂x] = (1/f₀) |LA|² ∂φ/∂x
-    v_S = (1/f₀) Im[(LA)* ∂(LA)/∂y] = (1/f₀) |LA|² ∂φ/∂y
-    w_S = (1/f₀) Im[(LA)* ∂(LA)/∂z] = (1/f₀) |LA|² ∂φ/∂z
+    i f Uˢ = J₀ = M_z* ∂_{s*}M_z − (∂_{s*}M*) M_zz
 
-where LA = |LA|e^{iφ} is the wave velocity amplitude and φ is the wave phase.
-This drift is in the direction of wave propagation (phase gradient).
-These wave corrections are important for Lagrangian particle advection.
+and the vertical drift from the matching K₀; see `compute_wave_velocities!`
+for the full expressions as implemented.
 
 The wave velocity LA is computed from the YBJ+ relation: LA = B + (k_h²/4)A
 where B is the evolved variable and A is the wave amplitude.
@@ -111,23 +110,23 @@ using ..QGYBJplus: fft_backward!, plan_transforms!
 using ..QGYBJplus: with_scratch, scratch_like, scratch_physical
 using ..QGYBJplus: invert_B_to_A!
 using ..QGYBJplus: launch!, on_backend, on_host, kernel_map!, kernel_mask,
-                   vertical_spacing, tridiagonal_scratch, RadialDealiasing
+                   vertical_spacing, tridiagonal_scratch, RadialDealiasing,
+                   _real_derivative_wavenumber
 import ..QGYBJplus.Elliptic: tridiagonal_row
 using ..QGYBJplus.Elliptic: _thomas_solve!
 const PARENT = Base.parentmodule(@__MODULE__)
 
 """
 N² profile for the velocity diagnostics: `N2_profile` itself when it is a real
-vector of length `nz` (kept in its own precision, so a model's device profile
-is never copied), and otherwise a constant profile of `N2_const`.
+vector (kept in its own precision, so a model's device profile is never
+copied), which must have length `nz`, and a constant profile of `N2_const`
+when it is `nothing`.
 """
 function _coerce_N2_profile(N2_profile, N2_const, nz, G::RuntimeGeometry)
     T = typeof(vertical_spacing(G))   # profiles share the grid's precision
     N2_profile === nothing && return fill(T(N2_const), nz)
-    if length(N2_profile) != nz
-        @warn "N2_profile length ($(length(N2_profile))) != nz ($nz), using constant N²=$(N2_const)"
-        return fill(T(N2_const), nz)
-    end
+    length(N2_profile) == nz || throw(DimensionMismatch(
+        "N2_profile has $(length(N2_profile)) values; the grid has $nz levels"))
     eltype(N2_profile) === T && return N2_profile
     return T.(real.(N2_profile))
 end
@@ -167,14 +166,15 @@ where the last term, from wave feedback, is supplied through `pv_forcing`.
 # Algorithm
 1. Compute û = -i kᵧ ψ̂ and v̂ = i kₓ ψ̂ in spectral space
 2. Transform to physical space via inverse FFT
-3. Optionally solve omega equation or use YBJ formula for w
+3. Optionally solve the omega equation for w (otherwise w = 0)
 
 # Arguments
 - `S::ModelFields`: ModelFields with ψ (input) and u, v, w (output)
 - `G::RuntimeGeometry`: RuntimeGeometry with wavenumbers kx, ky
 - `plans`: FFT plans (auto-generated if nothing)
 - `f`, `N2`: Scalar Coriolis frequency and fallback buoyancy frequency squared
-- `compute_w::Bool`: If true, compute vertical velocity; otherwise `w` is zeroed
+- `compute_w`: `true` computes the vertical velocity, `false` zeroes `w`, and
+  `nothing` leaves `w` as it is
 - `N2_profile::Vector`: Optional cell-center N²(z) profile, the fallback when
   no face profile is given
 - `N2_face_profile::Vector`: Optional upper-face N²(z) profile, used by the
@@ -221,7 +221,7 @@ end
 @kernel function _geostrophic_u_kernel!(uk, @Const(ψk), @Const(ky))
     k, i, j = @index(Global, NTuple)
     @inbounds begin
-        ikᵧ = im * ky[j]
+        ikᵧ = im * _real_derivative_wavenumber(ky, j)
         uk[k, i, j] = -ikᵧ * ψk[k, i, j]
     end
 end
@@ -230,7 +230,7 @@ end
 @kernel function _geostrophic_v_kernel!(vk, @Const(ψk), @Const(kx))
     k, i, j = @index(Global, NTuple)
     @inbounds begin
-        ikₓ = im * kx[i]
+        ikₓ = im * _real_derivative_wavenumber(kx, i)
         vk[k, i, j] = ikₓ * ψk[k, i, j]
     end
 end
@@ -260,10 +260,10 @@ function _compute_velocities!(S::ModelFields, G::RuntimeGeometry; plans=nothing,
 
     # The vertical velocity is a diagnostic: the omega equation, or zero
     # (the leading-order Lagrangian-mean w).
-    if compute_w
+    if compute_w === true
         compute_vertical_velocity!(S, G, plans; f, N2, N2_profile,
             N2_face_profile, workspace, dealias_mask, pv_forcing)
-    else
+    elseif compute_w === false
         fill!(S.w, zero(eltype(S.w)))
     end
 
@@ -548,6 +548,8 @@ This represents vertical motion induced by:
   Default: false (re-inverts for safety).
 - `t::Real`: Current time for computing the oscillating velocity e^{-ift}.
   If not provided (default), computes only the cosine component (t=0 snapshot).
+- `formulation`: `YBJPlus()` (default) or `YBJ()`. The re-inversion is the
+  YBJ⁺ one, so `YBJ()` requires `skip_inversion=true`.
 
 # Fortran Correspondence
 Matches YBJ vertical velocity computation in the Fortran implementation.
@@ -565,7 +567,14 @@ either:
 """
 function compute_ybj_vertical_velocity!(S::ModelFields, G::RuntimeGeometry, plans;
     f::Real=1.0, N2::Real=1.0, N2_profile=nothing, N2_face_profile=nothing,
-    workspace=nothing, skip_inversion=false, t=nothing)
+    workspace=nothing, skip_inversion=false, t=nothing, formulation=YBJPlus())
+    # The inversion here is the YBJ⁺ one, B = L⁺A. The original YBJ recovery
+    # needs the solvability constraint of the time step, so it cannot be
+    # redone from the fields alone, and L⁺ would overwrite A and C wrongly.
+    !skip_inversion && formulation isa YBJ && throw(ArgumentError(
+        "compute_ybj_vertical_velocity! recovers A with the YBJ⁺ inversion; " *
+        "for YBJ() fields pass skip_inversion=true to use the A already " *
+        "recovered, or call compute_ybj_vertical_velocity!(model)"))
     # If skip_inversion=false and no N2 profile is provided, B→A is re-inverted
     # with constant N², which is inconsistent with variable stratification.
     if !skip_inversion && N2_face_profile === nothing && N2_profile === nothing

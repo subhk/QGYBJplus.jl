@@ -49,6 +49,22 @@ function _prepare_simulation_output!(simulation::Simulation, plan)
     return simulation
 end
 
+"""
+An iteration count as a NetCDF attribute, which stores an `Int` as `Int32`:
+past that range it is a `Float64`, exact up to 2⁵³ and read back with `Int`.
+"""
+_iteration_attribute(iteration::Integer) =
+    iteration <= typemax(Int32) ? Int32(iteration) : Float64(iteration)
+
+"""
+The projection a step of `model` applies to B (see `_project_wave_envelope!`),
+which depends on the formulation and on whether the dynamics are linear.
+"""
+function _projection_name(model::QGYBJModel)
+    options = ETDModelOptions(model.physics, model.numerics)
+    return _wave_formulation_name(model) * (_linear(options) ? "/linear" : "/nonlinear")
+end
+
 """Global attribute recording that output carries the model's own units."""
 const _UNITS_CONVENTION =
     "Quantities are in the units of the model configuration " *
@@ -64,26 +80,29 @@ end
 
 """
 The state files (`state####.nc`, regular files only) already in `path`, in
-numbering order, with the time and iteration each records. A file that cannot
-be read gets iteration `typemax(Int)`, so only `overwrite=true` removes it.
+numbering order, with the time, iteration, and series ID each records. A file
+that cannot be read gets iteration `typemax(Int)`, so only `overwrite=true`
+removes it.
 """
 function _existing_state_files(path::AbstractString)
-    files = NamedTuple{(:index, :path, :time, :iteration),
-                       Tuple{Int, String, Float64, Int}}[]
+    files = NamedTuple{(:index, :path, :time, :iteration, :series_id),
+                       Tuple{Int, String, Float64, Int, Union{Nothing, String}}}[]
     isdir(path) || return files
     for name in readdir(path)
         matched = match(r"^state(\d+)\.nc$", name)
         file = joinpath(path, name)
         (matched === nothing || !_existing_output_file(file)) && continue
-        time, iteration = try
+        time, iteration, series_id = try
             NCDataset(file, "r") do dataset
-                (Float64(dataset["time"][1]), Int(dataset.attrib["iteration"]))
+                stored_id = get(dataset.attrib, "series_id", nothing)
+                (Float64(dataset["time"][1]), Int(dataset.attrib["iteration"]),
+                 stored_id isa AbstractString ? String(stored_id) : nothing)
             end
         catch exception
             exception isa InterruptException && rethrow()
-            (NaN, typemax(Int))
+            (NaN, typemax(Int), nothing)
         end
-        push!(files, (index=parse(Int, matched[1]), path=file, time, iteration))
+        push!(files, (index=parse(Int, matched[1]), path=file, time, iteration, series_id))
     end
     return sort!(files; by=file -> file.index)
 end
@@ -91,7 +110,9 @@ end
 """
 Identify the checkpoint to append after and any files to replace, without
 changing the directory. A matching clock alone cannot identify a checkpoint
-from another run.
+from another run, so the checkpoint is the file that was restored or, when
+the simulation was restored from a copy or the file has since been touched,
+the file of the same series (`series_id`) at the restart clock.
 """
 function _check_simulation_output(simulation::Simulation)
     specification = simulation.run_options.output
@@ -103,11 +124,13 @@ function _check_simulation_output(simulation::Simulation)
     checkpoint_index = if source === nothing
         nothing
     else
-        findlast(existing) do file
-            file.iteration == simulation.clock.iteration &&
-                file.time == simulation.clock.time &&
-                _same_checkpoint(source, stat(file.path))
-        end
+        at_clock(file) = file.iteration == simulation.clock.iteration &&
+                         file.time == simulation.clock.time
+        restored = findlast(file -> at_clock(file) &&
+                                    _same_checkpoint(source, stat(file.path)), existing)
+        restored !== nothing ? restored :
+            findlast(file -> at_clock(file) &&
+                             file.series_id == simulation.series_id, existing)
     end
     retained = something(checkpoint_index, 0)
     checkpoint = retained == 0 ? nothing : existing[retained]
@@ -147,9 +170,6 @@ function _advance_output_deadline!(manager::ModelOutputManager, time)
     manager.next_time = _next_deadline(time, schedule.interval, manager.time_step)
     return manager
 end
-
-_spectral_LA(model::QGYBJModel) =
-    _spectral_wave_velocity!(similar(model.fields.B), model.fields, model)
 
 """Host copy of a model array, for writing to disk."""
 _host_array(field) = Array(field)
@@ -210,7 +230,7 @@ function _define_vector!(dataset, name::AbstractString, dimension, values,
 end
 
 function _write_model_state_file!(manager::ModelOutputManager,
-    simulation::Simulation; as_stepped::Bool=false)
+    simulation::Simulation; as_stepped::Bool=false, projected::Bool=false)
 
     model = simulation.model
     runtime = model.runtime
@@ -254,7 +274,8 @@ function _write_model_state_file!(manager::ModelOutputManager,
     spectral = ("kx_index", "ky_index", "z")
     fourier = "horizontal Fourier coefficients (unnormalised forward FFT, " *
               "FFTW order; wavenumbers in kx and ky)"
-    NCDataset(filepath, "c") do dataset
+    # Written whole or not at all: a restart never reads a partial state.
+    _write_atomically(filepath; format=:netcdf4) do dataset
         nx, ny, nz = grid.size
         dataset.dim["x"] = nx
         dataset.dim["y"] = ny
@@ -264,8 +285,8 @@ function _write_model_state_file!(manager::ModelOutputManager,
         dataset.dim["ky_index"] = ny
         dataset.dim["time"] = 1
 
-        _define_vector!(dataset, "x", "x", grid.x, "x coordinate of the cell centres")
-        _define_vector!(dataset, "y", "y", grid.y, "y coordinate of the cell centres")
+        _define_vector!(dataset, "x", "x", grid.x, "x coordinate of the grid points (the lower faces of the cells)")
+        _define_vector!(dataset, "y", "y", grid.y, "y coordinate of the grid points (the lower faces of the cells)")
         # Heights in the grid's coordinates, which the CF attribute states
         # for other tools as well as for this package's file readers.
         _define_vector!(dataset, "z", "z", grid.z,
@@ -333,14 +354,26 @@ function _write_model_state_file!(manager::ModelOutputManager,
             "f0^2 / N2 at the upper cell faces")
 
         dataset.attrib["title"] = "QG-YBJ model state"
+        dataset.attrib["series_id"] = simulation.series_id
         dataset.attrib["units_convention"] = _UNITS_CONVENTION
         dataset.attrib["model_time"] = simulation.clock.time
-        dataset.attrib["iteration"] = simulation.clock.iteration
+        dataset.attrib["iteration"] = _iteration_attribute(simulation.clock.iteration)
         dataset.attrib["f0"] = model.physics.coriolis.f
         dataset.attrib["Lx"] = grid.extent[1]
         dataset.attrib["Ly"] = grid.extent[2]
         dataset.attrib["Lz"] = grid.extent[3]
         dataset.attrib["wave_formulation"] = _wave_formulation_name(model)
+        # `projected` marks a restored B that nothing has written to since
+        # (see `_restored_start`), which a step has projected just as well.
+        dataset.attrib["wave_envelope_projection"] =
+            projected || (as_stepped && model.runtime.step_state !== :new) ?
+            _projection_name(model) : "none"
+        origin = simulation.clock_origin
+        if origin !== nothing
+            dataset.attrib["clock_origin_time"] = origin[1]
+            dataset.attrib["clock_origin_iteration"] = _iteration_attribute(origin[2])
+            dataset.attrib["clock_origin_time_step"] = origin[3]
+        end
         dataset.attrib["flow_evolution"] = _flow_evolution_name(model)
         dataset.attrib["feedback_mode"] = _feedback_mode_name(model)
         dataset.attrib["generalized_pv"] =
@@ -359,12 +392,12 @@ Write a state file if one is due. `as_stepped` says that the model's fields
 are as the step just taken left them (see `_refresh_output_diagnostics!`).
 """
 function _maybe_write_simulation_output!(simulation::Simulation;
-    initial::Bool=false, as_stepped::Bool=false)
+    initial::Bool=false, as_stepped::Bool=false, projected::Bool=false)
 
     manager = simulation.output_manager
     manager === nothing && return simulation
     _output_due(manager, simulation.clock; initial) || return simulation
-    _write_model_state_file!(manager, simulation; as_stepped)
+    _write_model_state_file!(manager, simulation; as_stepped, projected)
     return simulation
 end
 
@@ -384,6 +417,8 @@ mutable struct EnergyDiagnosticsManager{T, S}
     mean_flow_PE::Vector{T}
     # Wall-clock time (`Base.time()`) the files were last written.
     last_write::Float64
+    # Number of records the files hold.
+    written::Int
     closed::Bool
 end
 
@@ -395,7 +430,7 @@ function EnergyDiagnosticsManager(specification::S, ::Type{T},
                 nothing
     return EnergyDiagnosticsManager{T, S}(
         specification, nothing, nothing, next_time, Float64(Δt),
-        T[], T[], T[], T[], T[], T[], 0.0, false)
+        T[], T[], T[], T[], T[], T[], 0.0, 0, false)
 end
 
 """Wall-clock seconds between rewrites of the energy files during a run."""
@@ -442,22 +477,22 @@ function _prepare_simulation_diagnostics!(simulation::Simulation; resume::Bool=t
     manager = EnergyDiagnosticsManager(
         specification, typeof(simulation.clock.time), simulation.clock.time,
         _time_step(simulation))
-    _resume_energy_series!(manager, simulation.clock; resume)
+    _resume_energy_series!(manager, simulation; resume)
     simulation.diagnostics_manager = manager
     return simulation
 end
 
 """
-Continue the energy series already in the diagnostic directory. A restored
-simulation (clock past iteration 0) keeps the stored records up to its
-restart time and does not record that time again. Other existing series are
-an error unless `overwrite=true`, which drops them (for a restored run, only
-the records after the restart time, unless the series cannot be read).
+Continue a matching energy series. A restored simulation keeps records up
+to its restart time and does not record that time again, nor a restart time
+that is off the schedule. Other series
+require `overwrite=true` to replace them in full.
 """
-function _resume_energy_series!(manager::EnergyDiagnosticsManager, clock::Clock; resume::Bool)
+function _resume_energy_series!(manager::EnergyDiagnosticsManager, simulation::Simulation; resume::Bool)
     specification = manager.specification
+    clock = simulation.clock
     _, stored, keep, tolerance =
-        _check_energy_series(specification, clock, manager.time_step; resume)
+        _check_energy_series(specification, simulation; resume)
     stored === nothing && return manager
 
     T = eltype(manager.time)
@@ -465,13 +500,40 @@ function _resume_energy_series!(manager::EnergyDiagnosticsManager, clock::Clock;
     for (name, _) in _ENERGY_COMPONENTS
         append!(getfield(manager, name), T.(getfield(stored, name)[1:keep]))
     end
+    # Records after the restart time are still in the files, to be replaced.
+    manager.written = keep == length(stored.time) ? keep : 0
+    # A run that was killed can have written its checkpoint without the
+    # records before it, which then exist nowhere.
+    schedule = specification.schedule
+    interval = schedule isa TimeInterval ? schedule.interval :
+               schedule isa IterationInterval ? schedule.interval * manager.time_step :
+               nothing
+    if keep > 0 && interval !== nothing &&
+       clock.time - stored.time[keep] > interval + tolerance
+        @warn "The energy series in $(specification.path) ends at time " *
+              "$(stored.time[keep]), before this run's restart time " *
+              "$(clock.time): the run that wrote it stopped before writing " *
+              "the records between, so the series continues with a gap."
+    end
     if keep > 0 && abs(stored.time[keep] - clock.time) <= tolerance
         # The restart time is already recorded.
         manager.last_time = T(clock.time)
         manager.last_iteration = clock.iteration
+    elseif keep > 0 && !_on_schedule(specification.schedule, clock, manager.time_step)
+        # An uninterrupted run has no record at an off-schedule restart time.
+        manager.last_iteration = clock.iteration
     end
     return manager
 end
+
+"""Whether `clock` is at a point of `schedule`, up to `_time_tolerance`."""
+_on_schedule(schedule::IterationInterval, clock, Δt) =
+    clock.iteration % schedule.interval == 0
+function _on_schedule(schedule::TimeInterval, clock, Δt)
+    nearest = round(clock.time / schedule.interval) * schedule.interval
+    return abs(clock.time - nearest) <= _time_tolerance(clock.time, nearest, Δt)
+end
+_on_schedule(schedule, clock, Δt) = false
 
 """
 The existing energy files of `specification`, the series stored in them (for a
@@ -482,15 +544,24 @@ replaced.
 A series that cannot be read, such as one left by a killed run, is replaced
 as a whole. Changes no file.
 """
-function _check_energy_series(specification::EnergyDiagnosticsOutput, clock::Clock,
-                              Δt; resume::Bool)
+function _check_energy_series(specification::EnergyDiagnosticsOutput, simulation::Simulation;
+                              resume::Bool)
+    clock = simulation.clock
+    Δt = _time_step(simulation)
     existing = filter(_existing_output_file, _energy_files(specification.path))
     tolerance = _time_tolerance(clock.time, clock.time, Δt)
     isempty(existing) && return existing, nothing, 0, tolerance
 
     summary = joinpath(specification.path, "total_energy.nc")
-    restored = resume && clock.iteration > 0
+    restored = resume && simulation.restart_file !== nothing && clock.iteration > 0
     stored = restored && isfile(summary) ? _try_read_energy_series(summary) : nothing
+    # Even a different simulation can have exactly the same output times.
+    if stored !== nothing && stored.series_id != simulation.series_id
+        specification.overwrite || throw(ArgumentError(
+            "energy diagnostics in $(specification.path) have no matching checkpoint series ID; " *
+            "choose another path or pass overwrite=true to start a new series"))
+        return existing, nothing, 0, tolerance
+    end
     keep = stored === nothing ? 0 :
            count(time -> time <= clock.time + tolerance, stored.time)
     if stored === nothing || keep < length(stored.time)
@@ -510,7 +581,7 @@ function _check_simulation_diagnostics(simulation::Simulation; resume::Bool)
     specification === false && return nothing
     manager = simulation.diagnostics_manager
     (manager !== nothing && !manager.closed) && return nothing
-    _check_energy_series(specification, simulation.clock, _time_step(simulation); resume)
+    _check_energy_series(specification, simulation; resume)
     return nothing
 end
 
@@ -544,7 +615,8 @@ function _read_energy_series(path::AbstractString)
         components = map(_ENERGY_COMPONENTS) do (name, _)
             name => Vector{Float64}(dataset[String(name)][:])
         end
-        (; time=Vector{Float64}(dataset["time"][:]), components...)
+        (; series_id=get(dataset.attrib, "series_id", nothing),
+           time=Vector{Float64}(dataset["time"][:]), components...)
     end
 end
 
@@ -592,11 +664,13 @@ end
     keep_flow = keep_mode(flow_mask, i, j)
     if keep_wave || keep_flow
         @inbounds kh² = kx[i]^2 + ky[j]^2
+        flow_kh² = _real_derivative_wavenumber(kx, i)^2 +
+                   _real_derivative_wavenumber(ky, j)^2
         for k in 1:nz
             @inbounds if keep_flow
                 # Horizontal fields use a full complex FFT, so Parseval assigns
                 # the zero mode the same weight as every other stored coefficient.
-                mean_flow_KE += kh² * abs2(psi[k, i, j])
+                mean_flow_KE += flow_kh² * abs2(psi[k, i, j])
 
                 if k < nz
                     ψz = (psi[k + 1, i, j] - psi[k, i, j]) / dz
@@ -659,7 +733,7 @@ function _local_energy_components(model::QGYBJModel, psi, A, C, real_template)
     runtime = model.runtime
     geometry = runtime.geometry
     nx, ny, nz = geometry.nx, geometry.ny, geometry.nz
-    dz = nz > 1 ? abs(geometry.z[2] - geometry.z[1]) : one(eltype(geometry.z))
+    dz = vertical_spacing(geometry)
     options = ETDModelOptions(model.physics, model.numerics)
     wave_mask = _linear(options) ? KeepAllModes() : runtime.dealias_mask
     flow_mask = _fixed_flow(options) ? KeepAllModes() : wave_mask
@@ -732,11 +806,19 @@ function _maybe_record_simulation_diagnostics!(simulation::Simulation;
 
     manager = simulation.diagnostics_manager
     manager === nothing && return simulation
-    _diagnostics_due(manager, simulation.clock; initial) || return simulation
-    _record_energy_diagnostics!(manager, simulation; as_stepped)
+    due = _diagnostics_due(manager, simulation.clock; initial)
+    due && _record_energy_diagnostics!(manager, simulation; as_stepped)
+    length(manager.time) > manager.written || return simulation
     # Keep the files current, so that a run that is killed keeps its series.
-    Base.time() - manager.last_write >= _ENERGY_WRITE_INTERVAL &&
-        _write_energy_diagnostics!(manager, simulation.model)
+    # A state file written at this iteration is a point a run can restart
+    # from, so the series on disk reaches it and the restart leaves no gap.
+    output = simulation.output_manager
+    checkpoint = output !== nothing &&
+                 output.last_iteration === simulation.clock.iteration
+    if checkpoint ||
+       (due && Base.time() - manager.last_write >= _ENERGY_WRITE_INTERVAL)
+        _write_energy_diagnostics!(manager, simulation)
+    end
     return simulation
 end
 
@@ -757,7 +839,8 @@ function _write_atomically(build, path::AbstractString; format=:netcdf3_classic)
     return path
 end
 
-function _define_energy_time!(dataset, times)
+function _define_energy_time!(dataset, times, series_id)
+    dataset.attrib["series_id"] = series_id
     dataset.dim["time"] = length(times)
     _define_vector!(dataset, "time", "time", times, "time")
     dataset.attrib["units_convention"] = _UNITS_CONVENTION
@@ -765,14 +848,15 @@ function _define_energy_time!(dataset, times)
 end
 
 function _write_energy_diagnostics!(manager::EnergyDiagnosticsManager,
-    model::QGYBJModel)
+    simulation::Simulation)
 
     manager.last_write = Base.time()
     isempty(manager.time) && return manager
+    records = length(manager.time)
     path = manager.specification.path
     for (name, long_name) in _ENERGY_COMPONENTS
         _write_atomically(joinpath(path, "$(name).nc")) do dataset
-            _define_energy_time!(dataset, manager.time)
+            _define_energy_time!(dataset, manager.time, simulation.series_id)
             _define_vector!(dataset, String(name), "time",
                             getfield(manager, name), long_name)
             dataset.attrib["title"] = "QG-YBJ energy diagnostic"
@@ -785,7 +869,7 @@ function _write_energy_diagnostics!(manager::EnergyDiagnosticsManager,
     # informational and is not part of the conserved coupled energy.
     coupled_energy = total_flow .+ manager.wave_PE .+ manager.wave_CE
     _write_atomically(joinpath(path, "total_energy.nc")) do dataset
-        _define_energy_time!(dataset, manager.time)
+        _define_energy_time!(dataset, manager.time, simulation.series_id)
         for (name, long_name) in _ENERGY_COMPONENTS
             _define_vector!(dataset, String(name), "time",
                             getfield(manager, name), long_name)
@@ -801,6 +885,7 @@ function _write_energy_diagnostics!(manager::EnergyDiagnosticsManager,
             "total_wave_energy + total_flow_energy")
         dataset.attrib["title"] = "QG-YBJ total energy diagnostics"
     end
+    manager.written = records
     return manager
 end
 
@@ -812,7 +897,7 @@ function _finish_simulation_diagnostics!(simulation::Simulation)
            manager.last_iteration !== simulation.clock.iteration
             _record_energy_diagnostics!(manager, simulation)
         end
-        _write_energy_diagnostics!(manager, simulation.model)
+        _write_energy_diagnostics!(manager, simulation)
     catch
         simulation.state = Failed
         rethrow()
@@ -822,14 +907,14 @@ function _finish_simulation_diagnostics!(simulation::Simulation)
     return simulation
 end
 
-function _finish_simulation_output!(simulation::Simulation)
+function _finish_simulation_output!(simulation::Simulation; as_stepped::Bool=false)
     manager = simulation.output_manager
     (manager === nothing || manager.closed) && return simulation
 
     try
         if simulation.state !== Failed &&
            manager.last_iteration !== simulation.clock.iteration
-            _write_model_state_file!(manager, simulation)
+            _write_model_state_file!(manager, simulation; as_stepped)
         end
     catch
         simulation.state = Failed
@@ -886,7 +971,18 @@ function _read_restart(model::QGYBJModel, path::AbstractString)
                     Int(dataset.attrib["iteration"]) : nothing
         time !== nothing && !isfinite(time) &&
             throw(ArgumentError("restart file $path has a non-finite time"))
-        (; q, B, psi, time, iteration)
+        series_id = get(dataset.attrib, "series_id", nothing)
+        series_id === nothing || (series_id isa AbstractString && !isempty(series_id)) ||
+            throw(ArgumentError("invalid checkpoint series ID in $path"))
+        projected = get(dataset.attrib, "wave_envelope_projection", "none") ==
+                    _projection_name(model)
+        origin_names = ("clock_origin_time", "clock_origin_iteration",
+                        "clock_origin_time_step")
+        clock_origin = all(name -> haskey(dataset.attrib, name), origin_names) ?
+            (Float64(dataset.attrib[origin_names[1]]),
+             Int(dataset.attrib[origin_names[2]]),
+             Float64(dataset.attrib[origin_names[3]])) : nothing
+        (; q, B, psi, time, iteration, series_id, projected, clock_origin)
     end
 end
 
@@ -924,10 +1020,9 @@ function _read_restart_streamfunction(dataset, path, destination)
 end
 
 """
-Compare the domain, f, and N² recorded in a restart file with `model`. The
-Fourier coefficients only mean the same field on a domain of the same size,
-so a different extent is an error. A different f or N² changes how q is
-inverted, which may be intended, so it only warns.
+Compare the grid, f, and N² recorded in a restart file with `model`. The
+Fourier coefficients require matching extents and origins. A different f or
+N² changes how q is inverted, which may be intended, so it only warns.
 """
 function _check_restart_configuration(model::QGYBJModel, dataset, path)
     attributes = dataset.attrib
@@ -937,6 +1032,24 @@ function _check_restart_configuration(model::QGYBJModel, dataset, path)
         isapprox(stored, value; rtol=1e-6) || throw(ArgumentError(
             "restart file $path is for a domain with $name = $stored; " *
             "the model has $name = $value"))
+    end
+    # Fourier phases are relative to the first horizontal node. Equal extents
+    # alone also do not guarantee the same vertical levels. Older checkpoints
+    # may omit coordinates. Allow rounding across Float32/Float64 restarts.
+    grid = model.grid
+    for (name, nodes, spacing) in (("x", grid.x, grid.dx), ("y", grid.y, grid.dy),
+                                    ("z", grid.z, grid.dz))
+        haskey(dataset, name) || continue
+        saved = dataset[name][:]
+        # Coordinates are serialized as Float64. The extent attribute
+        # preserves the original grid precision when available.
+        extent = get(attributes, "L" * name, nothing)
+        resolution = extent isa Float64 && eltype(nodes) === Float64 ?
+                     eps(Float64) : eps(Float32)
+        tolerance = min(spacing / 4, 4resolution * max(maximum(abs, nodes), spacing))
+        length(saved) == length(nodes) &&
+            all(v isa Real && abs(v - x) <= tolerance for (v, x) in zip(saved, nodes)) ||
+            throw(ArgumentError("restart file $path has different $name coordinates"))
     end
     f = model.physics.coriolis.f
     if haskey(attributes, "f0") && !isapprox(Float64(attributes["f0"]), f; rtol=1e-6)
@@ -962,8 +1075,8 @@ end
     restore!(simulation, path)
 
 Restore the prognostic `q` and `B` fields from a simulation state file and
-rebuild the model's diagnostic fields. The file must be for a domain of the
-same size and resolution; a different f or N² warns.
+rebuild the model's diagnostic fields. The stored grid coordinates, size,
+and resolution must match. A different f or N² warns.
 
 A `FixedFlow` model takes its prescribed streamfunction from the file; an
 evolving flow is inverted from the restored q.
@@ -985,7 +1098,18 @@ function restore!(simulation::Simulation, path::AbstractString)
     restart.time === nothing || (simulation.clock.time = T(restart.time))
     restart.iteration === nothing ||
         (simulation.clock.iteration = restart.iteration)
+    # The clock of the run that wrote the file counts from this origin, and
+    # so does a run that continues it (see `_clock_origin!`).
+    simulation.clock_origin = restart.clock_origin
     simulation.restart_file = source
+    simulation.series_id = restart.series_id === nothing ? _new_series_id() : restart.series_id
+    # A checkpoint written after a step holds a B this model's step has
+    # already projected: the first step of the run takes it as it is.
+    simulation.restart_fingerprint = nothing
+    if restart.projected
+        simulation.model.runtime.step_state = :projected
+        simulation.restart_fingerprint = _state_fingerprint(simulation.model)
+    end
     return simulation
 end
 

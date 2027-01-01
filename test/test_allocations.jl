@@ -61,6 +61,13 @@ const Q = QGYBJplus
                                  workspace=context.workspace)
             end
             @test wave_bytes < 0.25 * grid_array_bytes
+
+            solution = similar(fields.q)
+            drift = fill(-4.0, nz)
+            helmholtz_bytes = bytes_per_call() do
+                invert_helmholtz!(solution, fields.q, model; a=context.a, b=drift)
+            end
+            @test helmholtz_bytes < 0.25 * grid_array_bytes
         end
 
         @testset "velocity diagnosis reuses workspace buffers" begin

@@ -27,6 +27,7 @@ const _deadline_reached = parentmodule(@__MODULE__)._deadline_reached
 const _time_value = parentmodule(@__MODULE__)._time_value
 const _existing_output_file = parentmodule(@__MODULE__)._existing_output_file
 const _write_atomically = parentmodule(@__MODULE__)._write_atomically
+const _iteration_attribute = parentmodule(@__MODULE__)._iteration_attribute
 
 export write_particle_trajectories, read_particle_trajectories,
        write_particle_snapshot, create_particle_output_file,
@@ -41,7 +42,21 @@ function _dim_length(ds, name::String)
     return length(dim)
 end
 
-"""Host copies of the particle IDs, positions, and horizontal velocities."""
+"""
+Positions along a periodic direction without the wrapping into the domain:
+`position + wraps * period`, the continuous trajectory. A wrap count of
+another length (a state not yet advected) counts as zero.
+"""
+function _unwrapped(position::AbstractVector, wraps, period)
+    counts = Array(wraps)
+    length(counts) == length(position) || return copy(position)
+    return position .+ counts .* period
+end
+
+"""
+Host copies of the particle IDs, positions (wrapped into the domain, and
+unwrapped), and horizontal velocities.
+"""
 function _particle_snapshot(tracker::ParticleTracker)
     particles = tracker.particles
     return (
@@ -50,7 +65,9 @@ function _particle_snapshot(tracker::ParticleTracker)
         y = Array(particles.y),
         z = Array(particles.z),
         u = Array(particles.u),
-        v = Array(particles.v)
+        v = Array(particles.v),
+        x_unwrapped = _unwrapped(Array(particles.x), particles.wraps_x, tracker.Lx),
+        y_unwrapped = _unwrapped(Array(particles.y), particles.wraps_y, tracker.Ly)
     )
 end
 
@@ -66,6 +83,36 @@ function _write_metadata!(ds, metadata)
     return ds
 end
 
+"""
+Record how the stored x and y relate to the domain: positions in a periodic
+direction are wrapped into `[origin, origin + period)`, so a trajectory that
+leaves one side of the domain reappears at the other.
+"""
+function _write_domain_attributes!(ds, domain)
+    ds.attrib["periodic_x"] = Int(domain.config.periodic_x)
+    ds.attrib["periodic_y"] = Int(domain.config.periodic_y)
+    ds.attrib["x_origin"] = Float64(domain.x0)
+    ds.attrib["y_origin"] = Float64(domain.y0)
+    ds.attrib["x_period"] = Float64(domain.Lx)
+    ds.attrib["y_period"] = Float64(domain.Ly)
+    ds.attrib["position_convention"] =
+        "x and y are wrapped into [origin, origin + period) in periodic " *
+        "directions; x_unwrapped and y_unwrapped follow each trajectory " *
+        "across the boundary"
+    return ds
+end
+
+"""
+Refuse to replace an existing file unless `overwrite`, as the
+`ParticleOutputManager` does.
+"""
+function _check_standalone_target(filename, overwrite::Bool)
+    _existing_output_file(filename) && !overwrite && throw(ArgumentError(
+        "particle output $filename already exists; choose another name or " *
+        "pass overwrite=true to replace it"))
+    return filename
+end
+
 _attribute_value(value::Bool) = Int(value)
 _attribute_value(value::Symbol) = String(value)
 _attribute_value(value) = value
@@ -78,6 +125,13 @@ Manages automatic particle position saving at regular iteration intervals.
 Creates a dedicated `particles/` subdirectory for organized output.
 ================================================================================
 =#
+
+function _check_file_prefix(prefix)
+    # Collision checks and the snapshot summary enumerate one directory.
+    (isempty(prefix) || basename(prefix) != prefix || occursin('\\', prefix) ||
+     occursin('\0', prefix)) && throw(ArgumentError(
+        "file_prefix must be a nonempty filename prefix without a directory"))
+end
 
 """
     ParticleOutputManager(output_dir; save_interval_iter=0,
@@ -102,11 +156,12 @@ be:
 
 Each record holds the particle positions and their velocities at the
 recorded time. Times are `Float64`; positions and velocities are stored in
-the manager's precision, `T` in `ParticleOutputManager{T}` (`Float64` by
-default, whatever the particles' precision). Existing files of the same
-mode and prefix raise an error unless `overwrite=true`, which removes them. Particle positions are not part of the
-model restart files, so a restored simulation starts new trajectories: write
-them to another directory or prefix, or pass `overwrite=true`.
+the manager's precision, `T` in `ParticleOutputManager{T}` (`Float32` or the
+default `Float64`). `file_prefix` must contain no directory separators.
+Existing files of the same mode and prefix raise an error unless
+`overwrite=true`. A restored simulation starts new trajectories because
+restart files omit particle positions. Choose another directory or prefix,
+or pass `overwrite=true`.
 
 Pass the manager as `particle_output` when constructing a
 [`QGYBJplus.Simulation`](@ref).
@@ -143,6 +198,8 @@ mutable struct ParticleOutputManager{T<:AbstractFloat}
     z_series::Vector{Vector{T}}
     u_series::Vector{Vector{T}}
     v_series::Vector{Vector{T}}
+    xu_series::Vector{Vector{T}}     # Positions not wrapped into the domain
+    yu_series::Vector{Vector{T}}
     particle_ids::Vector{Int}
 
     # ModelFields flags
@@ -173,8 +230,7 @@ mutable struct ParticleOutputManager{T<:AbstractFloat}
                 "output_mode must be :snapshots, :trajectory, or :streaming"))
         isempty(output_dir) &&
             throw(ArgumentError("particle output directory cannot be empty"))
-        isempty(file_prefix) &&
-            throw(ArgumentError("particle output prefix cannot be empty"))
+        _check_file_prefix(file_prefix)
         # Create particles subdirectory
         particle_dir = joinpath(output_dir, "particles")
 
@@ -198,6 +254,8 @@ mutable struct ParticleOutputManager{T<:AbstractFloat}
             Vector{T}[],             # z_series
             Vector{T}[],             # u_series
             Vector{T}[],             # v_series
+            Vector{T}[],             # xu_series
+            Vector{T}[],             # yu_series
             Int[],                   # particle_ids
             false,                   # initialized
             0,                       # global_particle_count
@@ -239,13 +297,12 @@ function setup_particle_output!(manager::ParticleOutputManager{T},
         filename = joinpath(manager.particle_dir, "$(manager.file_prefix)_stream.nc")
         create_streaming_particle_file!(manager, tracker; np_global, filename)
         manager.current_file = filename
+    elseif manager.output_mode == :trajectory
+        # Keep the previous file until the replacement is complete.
+        manager.current_file = joinpath(manager.particle_dir,
+                                        "$(manager.file_prefix)_trajectory.nc")
     else
         foreach(rm, existing)
-        if manager.output_mode == :trajectory
-            # Trajectory mode accumulates in memory, writes at end
-            manager.current_file = joinpath(manager.particle_dir,
-                                            "$(manager.file_prefix)_trajectory.nc")
-        end
     end
     # Snapshot mode creates individual files per save
 
@@ -277,14 +334,29 @@ function _existing_particle_files(manager::ParticleOutputManager)
     return filter(_existing_output_file, joinpath.(manager.particle_dir, names))
 end
 
+function _check_particle_format(manager::ParticleOutputManager{T}) where T
+    _check_file_prefix(manager.file_prefix)
+    T in (Float32, Float64) || throw(ArgumentError(
+        "particle NetCDF output requires Float32 or Float64 (got $T)"))
+end
+
 """Error, changing no file, when existing files are in the way of `manager`."""
 function _check_existing_particle_files(manager::ParticleOutputManager)
+    _check_particle_format(manager)
     existing = _existing_particle_files(manager)
     isempty(existing) || manager.overwrite || throw(ArgumentError(
         "particle output $(join(basename.(existing), ", ")) already exists in " *
         "$(manager.particle_dir); choose another directory or prefix, or pass " *
         "overwrite=true to replace it"))
     return existing
+end
+
+# A manager can be initialized well before the first snapshot or the
+# trajectory write. Check the actual destination again at write time.
+function _check_particle_target(manager, filename)
+    _check_particle_format(manager)
+    _existing_output_file(filename) && !manager.overwrite &&
+        throw(ArgumentError("particle output $filename already exists"))
 end
 
 """
@@ -350,6 +422,8 @@ function save_particle_positions!(manager::ParticleOutputManager{T},
         push!(manager.time_series, manager_time)
         push!(manager.x_series, T.(data.x))
         push!(manager.y_series, T.(data.y))
+        push!(manager.xu_series, T.(data.x_unwrapped))
+        push!(manager.yu_series, T.(data.y_unwrapped))
         push!(manager.z_series, T.(data.z))
         push!(manager.u_series, T.(data.u))
         push!(manager.v_series, T.(data.v))
@@ -386,10 +460,11 @@ function save_particle_snapshot!(manager::ParticleOutputManager{T},
     # Create filename with iteration number, padded so names sort in time order
     filename = joinpath(manager.particle_dir,
                        "$(manager.file_prefix)_$(lpad(iteration, 8, '0')).nc")
+    _check_particle_target(manager, filename)
 
     HAS_NCDS || error("NCDatasets not available")
 
-    NCDatasets.Dataset(filename, "c") do ds
+    _write_atomically(filename; format=:netcdf4) do ds
         # Define dimensions
         ds.dim["particle"] = length(ids)
 
@@ -397,6 +472,8 @@ function save_particle_snapshot!(manager::ParticleOutputManager{T},
         defVar_particle = NCDatasets.defVar(ds, "particle", Int, ("particle",))
         defVar_x = NCDatasets.defVar(ds, "x", T, ("particle",))
         defVar_y = NCDatasets.defVar(ds, "y", T, ("particle",))
+        defVar_xu = NCDatasets.defVar(ds, "x_unwrapped", T, ("particle",))
+        defVar_yu = NCDatasets.defVar(ds, "y_unwrapped", T, ("particle",))
         defVar_z = NCDatasets.defVar(ds, "z", T, ("particle",))
         defVar_u = NCDatasets.defVar(ds, "u", T, ("particle",))
         defVar_v = NCDatasets.defVar(ds, "v", T, ("particle",))
@@ -405,6 +482,8 @@ function save_particle_snapshot!(manager::ParticleOutputManager{T},
         defVar_particle[:] = ids
         defVar_x[:] = x
         defVar_y[:] = y
+        defVar_xu[:] = data.x_unwrapped
+        defVar_yu[:] = data.y_unwrapped
         defVar_z[:] = z
         defVar_u[:] = u
         defVar_v[:] = v
@@ -412,6 +491,8 @@ function save_particle_snapshot!(manager::ParticleOutputManager{T},
         # Set variable attributes
         defVar_x.attrib["long_name"] = "x position"
         defVar_y.attrib["long_name"] = "y position"
+        defVar_xu.attrib["long_name"] = "x position, not wrapped into the domain"
+        defVar_yu.attrib["long_name"] = "y position, not wrapped into the domain"
         defVar_z.attrib["long_name"] = "z position"
         defVar_u.attrib["long_name"] = "x velocity at the recorded time"
         defVar_v.attrib["long_name"] = "y velocity at the recorded time"
@@ -421,10 +502,11 @@ function save_particle_snapshot!(manager::ParticleOutputManager{T},
         ds.attrib["units_convention"] = _UNITS_CONVENTION
         ds.attrib["created_at"] = string(now())
         ds.attrib["time"] = time
-        ds.attrib["iteration"] = iteration
+        ds.attrib["iteration"] = _iteration_attribute(iteration)
         ds.attrib["number_of_particles"] = length(ids)
         ds.attrib["integration_method"] = string(tracker.config.integration_method)
         ds.attrib["wave_motion"] = String(tracker.config.wave_motion)
+        _write_domain_attributes!(ds, tracker)
     end
 
     return filename
@@ -456,6 +538,8 @@ function create_streaming_particle_file!(manager::ParticleOutputManager{T},
         # Create trajectory variables
         defVar_x = NCDatasets.defVar(ds, "x", T, ("particle", "time"))
         defVar_y = NCDatasets.defVar(ds, "y", T, ("particle", "time"))
+        defVar_xu = NCDatasets.defVar(ds, "x_unwrapped", T, ("particle", "time"))
+        defVar_yu = NCDatasets.defVar(ds, "y_unwrapped", T, ("particle", "time"))
         defVar_z = NCDatasets.defVar(ds, "z", T, ("particle", "time"))
         defVar_u = NCDatasets.defVar(ds, "u", T, ("particle", "time"))
         defVar_v = NCDatasets.defVar(ds, "v", T, ("particle", "time"))
@@ -469,6 +553,8 @@ function create_streaming_particle_file!(manager::ParticleOutputManager{T},
 
         defVar_x.attrib["long_name"] = "x position"
         defVar_y.attrib["long_name"] = "y position"
+        defVar_xu.attrib["long_name"] = "x position, not wrapped into the domain"
+        defVar_yu.attrib["long_name"] = "y position, not wrapped into the domain"
         defVar_z.attrib["long_name"] = "z position"
         defVar_u.attrib["long_name"] = "x velocity at the recorded time"
         defVar_v.attrib["long_name"] = "y velocity at the recorded time"
@@ -481,6 +567,7 @@ function create_streaming_particle_file!(manager::ParticleOutputManager{T},
         ds.attrib["output_mode"] = "streaming"
         ds.attrib["integration_method"] = string(tracker.config.integration_method)
         ds.attrib["wave_motion"] = String(tracker.config.wave_motion)
+        _write_domain_attributes!(ds, tracker)
     end
 
     manager.particle_ids = particle_ids
@@ -518,6 +605,8 @@ function append_to_streaming_file!(manager::ParticleOutputManager{T},
         end
         ds["x"][:, new_idx] = x
         ds["y"][:, new_idx] = y
+        ds["x_unwrapped"][:, new_idx] = data.x_unwrapped
+        ds["y_unwrapped"][:, new_idx] = data.y_unwrapped
         ds["z"][:, new_idx] = z
         ds["u"][:, new_idx] = u
         ds["v"][:, new_idx] = v
@@ -583,6 +672,7 @@ function write_accumulated_trajectories!(manager::ParticleOutputManager{T},
                                          tracker::ParticleTracker{S};
                                          metadata::Dict=Dict()) where {T,S}
     filename = manager.current_file
+    _check_particle_target(manager, filename)
     np = length(manager.x_series[1])
     nt = length(manager.time_series)
     ids = isempty(manager.particle_ids) ? collect(1:np) : manager.particle_ids
@@ -595,7 +685,7 @@ function write_accumulated_trajectories!(manager::ParticleOutputManager{T},
 
     HAS_NCDS || error("NCDatasets not available")
 
-    NCDatasets.Dataset(filename, "c") do ds
+    _write_atomically(filename; format=:netcdf4) do ds
         # Define dimensions
         ds.dim["particle"] = np
         ds.dim["time"] = nt
@@ -607,6 +697,8 @@ function write_accumulated_trajectories!(manager::ParticleOutputManager{T},
         # Create trajectory variables
         defVar_x = NCDatasets.defVar(ds, "x", T, ("particle", "time"))
         defVar_y = NCDatasets.defVar(ds, "y", T, ("particle", "time"))
+        defVar_xu = NCDatasets.defVar(ds, "x_unwrapped", T, ("particle", "time"))
+        defVar_yu = NCDatasets.defVar(ds, "y_unwrapped", T, ("particle", "time"))
         defVar_z = NCDatasets.defVar(ds, "z", T, ("particle", "time"))
         defVar_u = NCDatasets.defVar(ds, "u", T, ("particle", "time"))
         defVar_v = NCDatasets.defVar(ds, "v", T, ("particle", "time"))
@@ -619,6 +711,8 @@ function write_accumulated_trajectories!(manager::ParticleOutputManager{T},
         for (t_idx, _) in enumerate(manager.time_series)
             defVar_x[:, t_idx] = manager.x_series[t_idx]
             defVar_y[:, t_idx] = manager.y_series[t_idx]
+            defVar_xu[:, t_idx] = manager.xu_series[t_idx]
+            defVar_yu[:, t_idx] = manager.yu_series[t_idx]
             defVar_z[:, t_idx] = manager.z_series[t_idx]
             defVar_u[:, t_idx] = manager.u_series[t_idx]
             defVar_v[:, t_idx] = manager.v_series[t_idx]
@@ -630,6 +724,8 @@ function write_accumulated_trajectories!(manager::ParticleOutputManager{T},
 
         defVar_x.attrib["long_name"] = "x position"
         defVar_y.attrib["long_name"] = "y position"
+        defVar_xu.attrib["long_name"] = "x position, not wrapped into the domain"
+        defVar_yu.attrib["long_name"] = "y position, not wrapped into the domain"
         defVar_z.attrib["long_name"] = "z position"
         defVar_u.attrib["long_name"] = "x velocity at the recorded time"
         defVar_v.attrib["long_name"] = "y velocity at the recorded time"
@@ -645,6 +741,7 @@ function write_accumulated_trajectories!(manager::ParticleOutputManager{T},
         ds.attrib["output_mode"] = "trajectory"
         ds.attrib["integration_method"] = string(tracker.config.integration_method)
         ds.attrib["wave_motion"] = String(tracker.config.wave_motion)
+        _write_domain_attributes!(ds, tracker)
         _write_metadata!(ds, metadata)
     end
 
@@ -691,6 +788,7 @@ Write summary file listing all snapshot files, and the user's `metadata`.
 function write_snapshot_summary!(manager::ParticleOutputManager, tracker::ParticleTracker;
                                  metadata::AbstractDict=Dict())
     summary_file = joinpath(manager.particle_dir, "$(manager.file_prefix)_summary.txt")
+    _check_particle_target(manager, summary_file)
     np_global = manager.global_particle_count
 
     open(summary_file, "w") do f
@@ -731,27 +829,36 @@ end
 # Complete-trajectory output
 
 """
-    write_particle_trajectories(filename, tracker; metadata=Dict())
+    write_particle_trajectories(filename, tracker; metadata=Dict(), overwrite=false)
 
 Write the tracker's in-memory trajectory history to a NetCDF file. The
 tracker keeps that history only when its configuration sets `save_interval`.
 During a simulation a [`ParticleOutputManager`](@ref) writes trajectories
 instead; its `:streaming` mode does so without holding them in memory.
+
+An existing `filename` is an error unless `overwrite=true`. The file is
+written whole or not at all. Positions in a periodic direction are wrapped
+into the domain in `x` and `y`; `x_unwrapped` and `y_unwrapped` hold the
+continuous trajectories.
 """
 function write_particle_trajectories(filename::String, tracker::ParticleTracker;
-                                    metadata::Dict=Dict())
-    return _write_particle_trajectories(filename, tracker.particles, tracker.config; metadata=metadata)
+                                    metadata::Dict=Dict(), overwrite::Bool=false)
+    return _write_particle_trajectories(filename, tracker.particles, tracker.config;
+                                        metadata, overwrite, domain=tracker)
 end
 
 function write_particle_trajectories(filename::String, tracker::NamedTuple;
-                                    metadata::Dict=Dict())
+                                    metadata::Dict=Dict(), overwrite::Bool=false)
     particles = getproperty(tracker, :particles)
     config = getproperty(tracker, :config)
-    return _write_particle_trajectories(filename, particles, config; metadata=metadata)
+    domain = hasproperty(tracker, :x0) ? tracker : nothing
+    return _write_particle_trajectories(filename, particles, config;
+                                        metadata, overwrite, domain)
 end
 
 function _write_particle_trajectories(filename::String, particles::ParticleState, config::ParticleConfig;
-                                     metadata::Dict=Dict())
+                                     metadata::Dict=Dict(), overwrite::Bool=false,
+                                     domain=nothing)
     if isempty(particles.time_history)
         @warn "No particle history to save: the tracker records one only when " *
               "its configuration sets save_interval (see ParticleConfig)"
@@ -766,8 +873,18 @@ function _write_particle_trajectories(filename::String, particles::ParticleState
         particles.y_history,
         particles.z_history,
         config;
-        metadata=metadata
+        metadata, overwrite, domain,
+        wraps_x=particles.wraps_x_history, wraps_y=particles.wraps_y_history
     )
+end
+
+"""
+Record `index` of a history without the wrapping into the domain, or as it is
+stored when the wrap counts or the domain's period are not known.
+"""
+function _history_unwrapped(series, wraps, index, domain, period::Symbol)
+    (domain === nothing || length(wraps) != length(series)) && return series[index]
+    return _unwrapped(series[index], wraps[index], getproperty(domain, period))
 end
 
 function _write_particle_trajectories_arrays(filename::String,
@@ -777,13 +894,18 @@ function _write_particle_trajectories_arrays(filename::String,
                                              y_series::Vector,
                                              z_series::Vector,
                                              config::ParticleConfig;
-                                             metadata::Dict=Dict())
+                                             metadata::Dict=Dict(),
+                                             overwrite::Bool=false,
+                                             domain=nothing,
+                                             wraps_x::Vector=Vector{Int32}[],
+                                             wraps_y::Vector=Vector{Int32}[])
     np = length(ids)
     nt = length(time_series)
 
     HAS_NCDS || error("NCDatasets not available")
+    _check_standalone_target(filename, overwrite)
 
-    NCDatasets.Dataset(filename, "c") do ds
+    _write_atomically(filename; format=:netcdf4) do ds
         # Define dimensions
         ds.dim["particle"] = np
         ds.dim["time"] = nt
@@ -795,6 +917,8 @@ function _write_particle_trajectories_arrays(filename::String,
         # Create trajectory variables
         x_var = NCDatasets.defVar(ds, "x", Float64, ("particle", "time"))
         y_var = NCDatasets.defVar(ds, "y", Float64, ("particle", "time"))
+        xu_var = NCDatasets.defVar(ds, "x_unwrapped", Float64, ("particle", "time"))
+        yu_var = NCDatasets.defVar(ds, "y_unwrapped", Float64, ("particle", "time"))
         z_var = NCDatasets.defVar(ds, "z", Float64, ("particle", "time"))
 
         # Fill coordinate data
@@ -805,6 +929,8 @@ function _write_particle_trajectories_arrays(filename::String,
         for (t_idx, _) in enumerate(time_series)
             x_var[:, t_idx] = x_series[t_idx]
             y_var[:, t_idx] = y_series[t_idx]
+            xu_var[:, t_idx] = _history_unwrapped(x_series, wraps_x, t_idx, domain, :Lx)
+            yu_var[:, t_idx] = _history_unwrapped(y_series, wraps_y, t_idx, domain, :Ly)
             z_var[:, t_idx] = z_series[t_idx]
         end
 
@@ -814,6 +940,8 @@ function _write_particle_trajectories_arrays(filename::String,
 
         x_var.attrib["long_name"] = "x position (horizontal)"
         y_var.attrib["long_name"] = "y position (horizontal)"
+        xu_var.attrib["long_name"] = "x position, not wrapped into the domain"
+        yu_var.attrib["long_name"] = "y position, not wrapped into the domain"
         z_var.attrib["long_name"] = "z position (vertical)"
 
         # Global attributes
@@ -825,6 +953,7 @@ function _write_particle_trajectories_arrays(filename::String,
         ds.attrib["wave_motion"] = String(config.wave_motion)
         ds.attrib["periodic_x"] = Int(config.periodic_x)
         ds.attrib["periodic_y"] = Int(config.periodic_y)
+        domain === nothing || _write_domain_attributes!(ds, domain)
         _write_metadata!(ds, metadata)
     end
 
@@ -838,7 +967,9 @@ end
 
 Read a trajectory file written by [`write_particle_trajectories`](@ref).
 The returned named tuple contains `x`, `y`, and `z` matrices in
-`(particle, time)` order, plus `time`, `particle_ids`, and file `attributes`.
+`(particle, time)` order, `x_unwrapped` and `y_unwrapped` (the positions
+without the wrapping into a periodic domain), plus `time`, `particle_ids`,
+and file `attributes`.
 
 ```julia
 trajectories = read_particle_trajectories("particles.nc")
@@ -852,6 +983,8 @@ function read_particle_trajectories(filename::String)
         x = nothing
         y = nothing
         z = nothing
+        x_unwrapped = nothing
+        y_unwrapped = nothing
         time = nothing
         particle_ids = nothing
         attributes = Dict{String,Any}()
@@ -893,6 +1026,11 @@ function read_particle_trajectories(filename::String)
                 error("Variable 'z' not found in $filename")
             end
 
+            # Files written before the unwrapped positions were stored
+            # give the wrapped ones.
+            x_unwrapped = haskey(ds, "x_unwrapped") ? Array(ds["x_unwrapped"][:, :]) : x
+            y_unwrapped = haskey(ds, "y_unwrapped") ? Array(ds["y_unwrapped"][:, :]) : y
+
             # Read global attributes
             for (name, value) in ds.attrib
                 attributes[name] = value
@@ -905,6 +1043,8 @@ function read_particle_trajectories(filename::String)
             x = x,
             y = y,
             z = z,
+            x_unwrapped = x_unwrapped,
+            y_unwrapped = y_unwrapped,
             time = time,
             particle_ids = particle_ids,
             attributes = attributes
@@ -917,16 +1057,20 @@ function read_particle_trajectories(filename::String)
 end
 
 """
-    write_particle_snapshot(filename, tracker, time)
+    write_particle_snapshot(filename, tracker, time; overwrite=false)
 
-Write current particle positions to NetCDF file (single time snapshot).
+Write current particle positions to NetCDF file (single time snapshot). An
+existing `filename` is an error unless `overwrite=true`; the file is written
+whole or not at all.
 """
-function write_particle_snapshot(filename::String, tracker::ParticleTracker, time::Real)
+function write_particle_snapshot(filename::String, tracker::ParticleTracker, time::Real;
+                                 overwrite::Bool=false)
     data = _particle_snapshot(tracker)
 
     HAS_NCDS || error("NCDatasets not available")
+    _check_standalone_target(filename, overwrite)
 
-    NCDatasets.Dataset(filename, "c") do ds
+    _write_atomically(filename; format=:netcdf4) do ds
         # Define dimensions
         ds.dim["particle"] = length(data.ids)
 
@@ -934,6 +1078,8 @@ function write_particle_snapshot(filename::String, tracker::ParticleTracker, tim
         particle_var = NCDatasets.defVar(ds, "particle", Int, ("particle",))
         x_var = NCDatasets.defVar(ds, "x", Float64, ("particle",))
         y_var = NCDatasets.defVar(ds, "y", Float64, ("particle",))
+        xu_var = NCDatasets.defVar(ds, "x_unwrapped", Float64, ("particle",))
+        yu_var = NCDatasets.defVar(ds, "y_unwrapped", Float64, ("particle",))
         z_var = NCDatasets.defVar(ds, "z", Float64, ("particle",))
         u_var = NCDatasets.defVar(ds, "u", Float64, ("particle",))
         v_var = NCDatasets.defVar(ds, "v", Float64, ("particle",))
@@ -942,6 +1088,8 @@ function write_particle_snapshot(filename::String, tracker::ParticleTracker, tim
         particle_var[:] = data.ids
         x_var[:] = data.x
         y_var[:] = data.y
+        xu_var[:] = data.x_unwrapped
+        yu_var[:] = data.y_unwrapped
         z_var[:] = data.z
         u_var[:] = data.u
         v_var[:] = data.v
@@ -951,6 +1099,8 @@ function write_particle_snapshot(filename::String, tracker::ParticleTracker, tim
 
         x_var.attrib["long_name"] = "x position (horizontal)"
         y_var.attrib["long_name"] = "y position (horizontal)"
+        xu_var.attrib["long_name"] = "x position, not wrapped into the domain"
+        yu_var.attrib["long_name"] = "y position, not wrapped into the domain"
         z_var.attrib["long_name"] = "z position (vertical)"
 
         u_var.attrib["long_name"] = "x velocity at the recorded time"
@@ -963,23 +1113,27 @@ function write_particle_snapshot(filename::String, tracker::ParticleTracker, tim
         ds.attrib["time"] = time
         ds.attrib["number_of_particles"] = length(data.ids)
         ds.attrib["wave_motion"] = String(tracker.config.wave_motion)
+        _write_domain_attributes!(ds, tracker)
     end
 
     return filename
 end
 
 """
-    create_particle_output_file(filename, tracker; append_mode=false)
+    create_particle_output_file(filename, tracker; append_mode=false, overwrite=false)
 
-Create NetCDF file for time series particle output.
+Create NetCDF file for time series particle output. An existing `filename`
+is an error unless `overwrite=true` (or `append_mode=true`, which leaves the
+file as it is).
 """
 function create_particle_output_file(filename::String, tracker::ParticleTracker;
-                                    append_mode::Bool=false)
+                                    append_mode::Bool=false, overwrite::Bool=false)
     particles = tracker.particles
     mode = append_mode ? "a" : "c"
     np_global = particles.np
 
     HAS_NCDS || error("NCDatasets not available")
+    append_mode || _check_standalone_target(filename, overwrite)
 
     NCDatasets.Dataset(filename, mode) do ds
         if !append_mode
@@ -994,6 +1148,8 @@ function create_particle_output_file(filename::String, tracker::ParticleTracker;
             # Create trajectory variables
             x_var = NCDatasets.defVar(ds, "x", Float64, ("particle", "time"))
             y_var = NCDatasets.defVar(ds, "y", Float64, ("particle", "time"))
+            xu_var = NCDatasets.defVar(ds, "x_unwrapped", Float64, ("particle", "time"))
+            yu_var = NCDatasets.defVar(ds, "y_unwrapped", Float64, ("particle", "time"))
             z_var = NCDatasets.defVar(ds, "z", Float64, ("particle", "time"))
             u_var = NCDatasets.defVar(ds, "u", Float64, ("particle", "time"))
             v_var = NCDatasets.defVar(ds, "v", Float64, ("particle", "time"))
@@ -1007,6 +1163,8 @@ function create_particle_output_file(filename::String, tracker::ParticleTracker;
 
             x_var.attrib["long_name"] = "x position (horizontal)"
             y_var.attrib["long_name"] = "y position (horizontal)"
+            xu_var.attrib["long_name"] = "x position, not wrapped into the domain"
+            yu_var.attrib["long_name"] = "y position, not wrapped into the domain"
             z_var.attrib["long_name"] = "z position (vertical)"
 
             u_var.attrib["long_name"] = "x velocity at the recorded time"
@@ -1019,6 +1177,7 @@ function create_particle_output_file(filename::String, tracker::ParticleTracker;
             ds.attrib["number_of_particles"] = np_global
             ds.attrib["integration_method"] = string(tracker.config.integration_method)
             ds.attrib["wave_motion"] = String(tracker.config.wave_motion)
+            _write_domain_attributes!(ds, tracker)
         end
     end
 
@@ -1051,6 +1210,10 @@ function append_particle_data!(filename::String, tracker::ParticleTracker,
         end
         ds["x"][:, new_time_index] = data.x
         ds["y"][:, new_time_index] = data.y
+        if haskey(ds, "x_unwrapped")
+            ds["x_unwrapped"][:, new_time_index] = data.x_unwrapped
+            ds["y_unwrapped"][:, new_time_index] = data.y_unwrapped
+        end
         ds["z"][:, new_time_index] = data.z
         ds["u"][:, new_time_index] = data.u
         ds["v"][:, new_time_index] = data.v
@@ -1061,7 +1224,8 @@ end
 
 """
     write_particle_trajectories_by_zlevel(base_filename, tracker;
-                                          z_tolerance=1e-6, metadata=Dict())
+                                          z_tolerance=1e-6, metadata=Dict(),
+                                          overwrite=false)
 
 Write the tracker's in-memory trajectory history to one NetCDF file per
 initial z level, to analyse particles at different depths separately.
@@ -1071,7 +1235,8 @@ point written `p` (for example `particles_z-250p0.nc`), and record it in
 their `z_level` attribute. Returns a `Dict` from each level to its file.
 
 The tracker keeps a history only when its configuration sets `save_interval`
-(see [`ParticleConfig`](@ref)).
+(see [`ParticleConfig`](@ref)). Existing files are an error unless
+`overwrite=true`; they are checked before any is written.
 
 Example:
 ```julia
@@ -1090,7 +1255,8 @@ files = write_particle_trajectories_by_zlevel("particles", simulation.model.part
 """
 function write_particle_trajectories_by_zlevel(base_filename::String, tracker::ParticleTracker;
                                               z_tolerance::Float64=1e-6,
-                                              metadata::Dict=Dict())
+                                              metadata::Dict=Dict(),
+                                              overwrite::Bool=false)
     particles = tracker.particles
 
     if isempty(particles.x_history)
@@ -1132,11 +1298,15 @@ function write_particle_trajectories_by_zlevel(base_filename::String, tracker::P
     # Save each group to separate file
     output_files = Dict{Float64, String}()
 
+    # The shortest decimal form of the level in the particles' precision
+    # names it uniquely: distinct levels give distinct names.
+    level_filename(z_level) =
+        "$(base_filename)_z$(replace(string(T(z_level)), "." => "p")).nc"
+    foreach(z_level -> _check_standalone_target(level_filename(z_level), overwrite),
+            keys(z_groups))
+
     for (z_level, particle_indices) in z_groups
-        # The shortest decimal form of the level in the particles' precision
-        # names it uniquely: distinct levels give distinct names.
-        z_str = replace(string(T(z_level)), "." => "p")
-        filename = "$(base_filename)_z$(z_str).nc"
+        filename = level_filename(z_level)
 
         println("Saving z=$(round(z_level, digits=3)) to $filename")
 
@@ -1152,7 +1322,8 @@ function write_particle_trajectories_by_zlevel(base_filename::String, tracker::P
         level_metadata["particle_indices"] = particle_indices
 
         # Write trajectories for this z-level
-        write_particle_trajectories(filename, subset_tracker; metadata=level_metadata)
+        write_particle_trajectories(filename, subset_tracker;
+                                    metadata=level_metadata, overwrite)
 
         output_files[z_level] = filename
     end
@@ -1194,6 +1365,12 @@ function create_zlevel_subset(tracker::ParticleTracker{T}, particle_indices::Vec
                                   Vector{Int}[] :
                                   [id_t[particle_indices] for id_t in original.id_history]
     subset_particles.time_history = copy(original.time_history)
+    subset_particles.wraps_x = Array(original.wraps_x)[particle_indices]
+    subset_particles.wraps_y = Array(original.wraps_y)[particle_indices]
+    subset_particles.wraps_x_history =
+        [wraps[particle_indices] for wraps in original.wraps_x_history]
+    subset_particles.wraps_y_history =
+        [wraps[particle_indices] for wraps in original.wraps_y_history]
 
     # Create a minimal subset tracker (only fields needed for I/O)
     # We use duck-typing here - return a NamedTuple that works with write_particle_trajectories
@@ -1202,6 +1379,7 @@ function create_zlevel_subset(tracker::ParticleTracker{T}, particle_indices::Vec
         config = tracker.config,
         nx = tracker.nx, ny = tracker.ny, nz = tracker.nz,
         Lx = tracker.Lx, Ly = tracker.Ly, Lz = tracker.Lz,
+        x0 = tracker.x0, y0 = tracker.y0,
     )
 end
 

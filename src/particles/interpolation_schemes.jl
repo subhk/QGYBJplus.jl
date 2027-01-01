@@ -108,6 +108,9 @@ end
 function _interpolate_stencil(::Val{S}, fields::NTuple{N, AbstractArray{T, 3}},
                               parities::NTuple{N, Int}, x::T, y::T, z::T,
                               grid_info, boundary_conditions) where {S, N, T}
+    # A non-finite position lies in no cell: it gives NaN, not the error of
+    # an index that cannot be formed, which a kernel could not raise.
+    (isfinite(x) & isfinite(y) & isfinite(z)) || return ntuple(_ -> T(NaN), Val(N))
     nz, nx, ny = size(first(fields))
     dx, dy, dz = grid_info.dx, grid_info.dy, grid_info.dz
     z_min = hasproperty(grid_info, :z_min) ? grid_info.z_min : -grid_info.Lz

@@ -206,7 +206,7 @@ using QGYBJplus
                 particles.time = 1.0
 
                 # The segment's directory is missing, so writing it fails.
-                @test_throws NCDatasets.NetCDFError QGYBJplus.UnifiedParticleAdvection.save_particle_state!(tracker)
+                @test_throws Base.IOError QGYBJplus.UnifiedParticleAdvection.save_particle_state!(tracker)
                 @test particles.time_history ≈ [0.0]
                 @test tracker.output_file_sequence == 0
             end
@@ -276,7 +276,9 @@ using QGYBJplus
             rm(blocked_snapshot)
             QGYBJplus.setup_particle_output!(particle_output, model.particles)
             mkdir(blocked_snapshot)
-            @test_throws NCDatasets.NetCDFError run!(failing_simulation)
+            # Atomic output checks the destination before opening NetCDF.
+            @test_throws ArgumentError run!(failing_simulation)
+            @test isdir(blocked_snapshot)
             @test failing_simulation.state == Failed
             @test particle_output.save_count == 0
             @test particle_output.closed
@@ -493,13 +495,18 @@ end
             particle_advec_time=0.25))
         particles = model.particles.particles
         x₀ = copy(particles.x)
-        for n in 0:2
+        for n in 0:1
             advect_particles!(model, 0.1; current_time=0.1n)
         end
         @test particles.x == x₀
+        # Released at 0.25, within the third step: the particles move over the
+        # rest of it, 0.05 at a speed of at most 0.1, not over the whole step.
+        advect_particles!(model, 0.1; current_time=0.2)
+        @test particles.x != x₀
+        @test maximum(abs, particles.x .- x₀) <= 0.05 * 0.1
         @test particles.time ≈ 0.3
-        # Released at 0.3: the velocities there are the flow's, as in a run
-        # restored at 0.3, not zero.
+        x₀ = copy(particles.x)
+        # The velocities at 0.3 are the flow's, not zero.
         velocity = [interpolate_velocity_at_position(particles.x[i], particles.y[i],
                         particles.z[i], model.particles, particles.time)
                     for i in 1:particles.np]
@@ -682,6 +689,12 @@ end
 
             file = joinpath(path, "trajectories.nc")
             write_particle_trajectories(file, model.particles)
+            # An existing file is kept unless overwrite is asked for.
+            @test_throws ArgumentError write_particle_trajectories(file, model.particles)
+            write_particle_trajectories(file, model.particles; overwrite=true)
+            NCDataset(file, "r") do dataset
+                @test dataset.attrib["y_period"] ≈ 2π
+            end
             trajectories = read_particle_trajectories(file)
             @test trajectories.x == reduce(hcat, history.x_history)
             @test trajectories.z == reduce(hcat, history.z_history)
@@ -723,8 +736,19 @@ end
                 @test dataset["x"][:, end] == tracker.particles.x
             end
             missing_directory = joinpath(path, "missing")
-            @test_throws NCDatasets.NetCDFError write_particle_snapshot(
+            @test_throws Base.IOError write_particle_snapshot(
                 joinpath(missing_directory, "snapshot.nc"), tracker, 0.0)
+            # Existing files are kept unless overwrite is asked for.
+            snapshot = joinpath(path, "snapshot.nc")
+            write_particle_snapshot(snapshot, tracker, 0.0)
+            @test_throws ArgumentError write_particle_snapshot(snapshot, tracker, 0.0)
+            write_particle_snapshot(snapshot, tracker, 0.0; overwrite=true)
+            @test_throws ArgumentError create_particle_output_file(file, tracker)
+            NCDataset(snapshot, "r") do dataset
+                @test dataset.attrib["x_period"] ≈ 2π
+                @test dataset.attrib["x_origin"] == 0
+                @test dataset.attrib["periodic_x"] == 1
+            end
             @test_throws NCDatasets.NetCDFError create_particle_output_file(
                 joinpath(missing_directory, "series.nc"), tracker)
         end
@@ -1001,6 +1025,178 @@ end
                 end
             end
         end
+    finally
+        finalize_model!(model)
+    end
+end
+
+@testset "A non-periodic direction holds particles at the edge" begin
+    grid = RectilinearGrid(size=(8, 8, 4), extent=(2π, 2π, 1.0))
+    model = QGYBJModel(grid=grid, coriolis=FPlane(f=1.0),
+        stratification=ConstantStratification(N²=1.0), flow=FixedFlow(),
+        feedback=NoFeedback(), verbose=false)
+    try
+        # u = -ψ_y = 0.5 along y = π/2, and v = 0.
+        set!(model; ψ=(x, y, z) -> 0.5cos(y), verbose=false)
+        initialize_particles!(model, particles_custom([(6.0, π / 2, -0.5), (1.0, π / 2, -0.5)];
+            periodic_x=false))
+        particles = model.particles.particles
+        for n in 0:9
+            advect_particles!(model, 0.1; current_time=0.1n)
+        end
+        # The first particle reaches the edge and stays, with no velocity into
+        # it; the second moves freely with the flow's velocity.
+        @test particles.x[1] == 2π
+        @test particles.u[1] == 0
+        @test particles.x[2] ≈ 1.5
+        @test particles.u[2] ≈ 0.5
+    finally
+        finalize_model!(model)
+    end
+end
+
+@testset "Trajectory splitting does not replace an earlier series" begin
+    model = particle_output_test_model()
+    enable! = QGYBJplus.UnifiedParticleAdvection.enable_auto_file_splitting!
+    try
+        initialize_particles!(model, particles_in_box(Float64, -0.5;
+            x_max=2π, y_max=2π, nx=2, ny=2, save_interval=0.0))
+        mktempdir() do path
+            base = joinpath(path, "split")
+            touch("$base.nc")
+            touch("$(base)_part3.nc")
+            touch("$(base)_partial.nc")
+            @test_throws ArgumentError enable!(model.particles, base)
+            @test isfile("$base.nc")
+            enable!(model.particles, base; overwrite=true)
+            @test !isfile("$base.nc") && !isfile("$(base)_part3.nc")
+            @test isfile("$(base)_partial.nc")
+        end
+    finally
+        finalize_model!(model)
+    end
+end
+
+@testset "Unwrapped positions follow particles across the boundary" begin
+    grid = RectilinearGrid(size=(8, 8, 4), extent=(2π, 2π, 1.0))
+    model = QGYBJModel(grid=grid, coriolis=FPlane(f=1.0),
+        stratification=ConstantStratification(N²=1.0), flow=FixedFlow(),
+        feedback=NoFeedback(), verbose=false)
+    try
+        # u = 0.5 along y = π/2 and -0.5 along y = 3π/2; v = 0.
+        set!(model; ψ=(x, y, z) -> 0.5cos(y), verbose=false)
+        mktempdir() do path
+            for mode in (:trajectory, :streaming, :snapshots)
+                initialize_particles!(model, particles_custom(
+                    [(6.0, π / 2, -0.5), (0.2, 3π / 2, -0.5)]; save_interval=0.0))
+                simulation = Simulation(model; Δt=0.1, stop_iteration=20,
+                    output=false, diagnostics=false, verbose=false,
+                    particle_output=ParticleOutputManager(joinpath(path, String(mode));
+                        save_interval_iter=5, output_mode=mode))
+                run!(simulation)
+                particles = model.particles.particles
+                # Both cross a boundary: the stored positions are wrapped,
+                # the unwrapped ones are the straight paths.
+                @test Array(particles.x) ≈ [7.0 - 2π, -0.8 + 2π]
+                @test Array(particles.wraps_x) == [1, -1]
+                @test Array(particles.wraps_y) == [0, 0]
+                directory = joinpath(path, String(mode), "particles")
+                file = joinpath(directory, last(sort(filter(endswith(".nc"), readdir(directory)))))
+                NCDataset(file, "r") do dataset
+                    # One record per file for snapshots, all of them otherwise.
+                    final(name) = (values = Array(dataset[name]);
+                                   ndims(values) == 1 ? values : values[:, end])
+                    @test final("x_unwrapped") ≈ [7.0, -0.8]
+                    @test final("x") ≈ [7.0 - 2π, -0.8 + 2π]
+                    @test Array(dataset["y_unwrapped"]) == Array(dataset["y"])
+                end
+            end
+            # The tracker's own history records them too.
+            file = joinpath(path, "history.nc")
+            write_particle_trajectories(file, model.particles)
+            trajectories = read_particle_trajectories(file)
+            @test trajectories.x_unwrapped[:, end] ≈ [7.0, -0.8]
+            @test trajectories.x_unwrapped[:, 1] ≈ [6.0, 0.2]
+            @test all(abs.(diff(trajectories.x_unwrapped; dims=2)) .< 0.06)
+            # New particles start with no crossings.
+            initialize_particles!(model, particles_custom([(6.0, π / 2, -0.5)]))
+            @test Array(model.particles.particles.wraps_x) == [0]
+        end
+    finally
+        finalize_model!(model)
+    end
+end
+
+@testset "Particles placed outside a periodic domain are stored wrapped" begin
+    grid = RectilinearGrid(size=(8, 8, 4), extent=(2π, 2π, 1.0))
+    model = QGYBJModel(grid=grid, coriolis=FPlane(f=1.0),
+        stratification=ConstantStratification(N²=1.0), flow=FixedFlow(),
+        feedback=NoFeedback(), verbose=false)
+    try
+        initialize_particles!(model, particles_custom(
+            [(-1.0, 7.0, -0.5), (3.0 + 4π, 1.0, -0.5)]; save_interval=0.0))
+        particles = model.particles.particles
+        @test Array(particles.x) ≈ [2π - 1, 3.0]
+        @test Array(particles.y) ≈ [7 - 2π, 1.0]
+        @test Array(particles.wraps_x) == [-1, 2]
+        @test Array(particles.wraps_y) == [1, 0]
+        # The unwrapped positions are where the particles were placed.
+        mktempdir() do path
+            file = joinpath(path, "history.nc")
+            write_particle_trajectories(file, model.particles)
+            trajectories = read_particle_trajectories(file)
+            @test trajectories.x_unwrapped[:, 1] ≈ [-1.0, 3.0 + 4π]
+            @test trajectories.y_unwrapped[:, 1] ≈ [7.0, 1.0]
+        end
+        # Several particles of a row need a row to lie along.
+        @test_throws ArgumentError initialize_particles!(model,
+            particles_in_box(-0.5; x_min=1.0, x_max=1.0, y_max=1.0, nx=3, ny=2))
+        initialize_particles!(model,
+            particles_in_box(-0.5; x_min=1.0, x_max=1.0, y_max=1.0, nx=1, ny=2))
+        @test Array(model.particles.particles.x) == [1.0, 1.0]
+    finally
+        finalize_model!(model)
+    end
+end
+
+@testset "A non-finite position interpolates to NaN" begin
+    interpolate_fields = QGYBJplus.UnifiedParticleAdvection.interpolate_fields
+    info = (dx=0.5, dy=0.5, dz=0.25, Lx=2.0, Ly=2.0, Lz=1.0,
+            z_min=-1.0, z_max=0.0, z0=-0.875)
+    bc = (periodic_x=true, periodic_y=true)
+    fields = (ones(4, 4, 4), ones(4, 4, 4))
+    for method in (TRILINEAR, TRICUBIC, QUINTIC),
+        position in ((NaN, 0.5, -0.5), (0.5, Inf, -0.5), (0.5, 0.5, NaN))
+        @test all(isnan, interpolate_fields(fields, (1, 1), position..., info, bc, method))
+    end
+    @test all(==(1), interpolate_fields(fields, (1, 1), 0.5, 0.5, -0.5, info, bc, TRILINEAR))
+end
+
+@testset "Particles released within the first step have its starting velocity" begin
+    grid = RectilinearGrid(size=(8, 8, 4), extent=(2π, 2π, 1.0))
+    model = QGYBJModel(grid=grid, coriolis=FPlane(f=1.0),
+        stratification=ConstantStratification(N²=1.0), flow=FixedFlow(),
+        feedback=NoFeedback(), verbose=false)
+    try
+        set!(model; ψ=(x, y, z) -> 0.1sin(x) * cos(y), verbose=false)
+        initialize_particles!(model, particles_in_box(Float64, -0.5;
+            x_min=0.3, x_max=2.3, y_min=0.4, y_max=2.4, nx=2, ny=2,
+            particle_advec_time=0.05))
+        tracker = model.particles
+        QGYBJplus._align_particle_time!(tracker, 0.0, 0.1)
+        QGYBJplus._record_particle_velocity!(tracker, model, 0.0)
+        # The snapshot is kept, but the particles are still at rest.
+        @test tracker.current.valid
+        @test tracker.current.time == 0.0
+        @test !tracker.released
+        @test all(iszero, tracker.particles.u)
+        # A release after the first step takes no snapshot.
+        initialize_particles!(model, particles_in_box(Float64, -0.5;
+            x_max=2.3, y_max=2.4, nx=2, ny=2, particle_advec_time=0.25))
+        tracker = model.particles
+        QGYBJplus._align_particle_time!(tracker, 0.0, 0.1)
+        QGYBJplus._record_particle_velocity!(tracker, model, 0.0)
+        @test !tracker.current.valid
     finally
         finalize_model!(model)
     end

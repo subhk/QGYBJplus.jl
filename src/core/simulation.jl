@@ -83,5 +83,15 @@ mutable struct Simulation{M, T, I, R}
     particle_output_manager::Any
     # File identity captured by restore! for continuing state output.
     restart_file::Union{Nothing, Base.StatStruct}
+    # Hash of the q and B restored from a checkpoint whose B a step had
+    # already projected; the first step then does not project it again.
+    restart_fingerprint::Union{Nothing, UInt}
+    # Time, iteration, and time step the clock counts from, as t₀ + (n - n₀)Δt
+    # (see `_clock_origin!`); `nothing` before the first run.
+    clock_origin::Union{Nothing, Tuple{Float64, Int, Float64}}
+    # Shared by checkpoints and energy records, including after a restart.
+    series_id::String
     state::SimulationState
 end
+
+_new_series_id() = string(rand(RandomDevice(), UInt128); base=16, pad=32)

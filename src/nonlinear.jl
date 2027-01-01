@@ -22,7 +22,7 @@ The nonlinear terms represent:
    - Waves can modify the mean flow through nonlinear wave-wave interactions
    - This is the Xie & Vanneste (2015) wave feedback term
 
-4. HYPERDIFFUSION: -ν₁(-∇²)^n₁ - ν₂(-∇²)^n₂
+4. HYPERDIFFUSION: grid-scaled by default, or -ν₁(-∇²)^n₁ - ν₂(-∇²)^n₂
    - Numerical dissipation for stability
    - Two operators allow selective damping at different scales
 
@@ -54,7 +54,8 @@ using ..QGYBJplus: fft_forward!, fft_backward!
 using ..QGYBJplus: allocate_fft_backward_dst
 using ..QGYBJplus: with_scratch, scratch_like, scratch_physical, scratch_phys_like
 using ..QGYBJplus: launch!, kernel_map!, kernel_mask, keep_mode, dealias!,
-                   KeepAllModes, RadialDealiasing, vertical_spacing
+                   KeepAllModes, RadialDealiasing, vertical_spacing,
+                   _real_derivative_wavenumber
 
 # Alias for internal use
 const _allocate_fft_dst = allocate_fft_backward_dst
@@ -62,11 +63,6 @@ const _allocate_fft_dst = allocate_fft_backward_dst
 """Kernel rule for a nonlinear-term `Lmask`: `nothing` is the radial 2/3 rule."""
 _nonlinear_mask(Lmask, G::RuntimeGeometry, array) =
     kernel_mask(Lmask, array, RadialDealiasing(G.nx, G.ny))
-
-# Prefilter spectral inputs to the 2/3 mask before nonlinear products.
-function _prefilter_spectral!(dst, src, G::RuntimeGeometry, Lmask)
-    return dealias!(dst, src, _nonlinear_mask(Lmask, G, dst))
-end
 
 #=
 ================================================================================
@@ -78,8 +74,11 @@ end
 @kernel function _gradient_kernel!(χx, χy, @Const(χ), @Const(kx), @Const(ky), mask)
     k, i, j = @index(Global, NTuple)
     @inbounds if keep_mode(mask, i, j)
-        χx[k, i, j] = im * kx[i] * χ[k, i, j]
-        χy[k, i, j] = im * ky[j] * χ[k, i, j]
+        # A first derivative has no Nyquist mode (see
+        # `_real_derivative_wavenumber`), which matters only for a mask that
+        # keeps it: the 2/3 rule does not.
+        χx[k, i, j] = im * _real_derivative_wavenumber(kx, i) * χ[k, i, j]
+        χy[k, i, j] = im * _real_derivative_wavenumber(ky, j) * χ[k, i, j]
     else
         χx[k, i, j] = zero(eltype(χx))
         χy[k, i, j] = zero(eltype(χy))
@@ -91,7 +90,8 @@ end
                                      @Const(ky), mask)
     k, i, j = @index(Global, NTuple)
     @inbounds if keep_mode(mask, i, j)
-        nχ[k, i, j] = im * kx[i] * uχ[k, i, j] + im * ky[j] * vχ[k, i, j]
+        nχ[k, i, j] = im * _real_derivative_wavenumber(kx, i) * uχ[k, i, j] +
+                      im * _real_derivative_wavenumber(ky, j) * vχ[k, i, j]
     else
         nχ[k, i, j] = zero(eltype(nχ))
     end
@@ -269,58 +269,6 @@ This form is used in the Fortran code for better conservation properties.
 ================================================================================
 =#
 
-"""
-    convol_waqg!(nqk, nBRk, nBIk, u, v, qk, BRk, BIk, G, plans; Lmask=nothing)
-
-Compute advection terms in divergence form, matching Fortran `convol_waqg`.
-
-# Mathematical Form
-Uses the divergence form of the Jacobian:
-
-    J(ψ, q) = ∂(uq)/∂x + ∂(vq)/∂y
-
-where u, v are the geostrophic velocities (in real space).
-
-# Output
-- `nqk`:  Ĵ(ψ, q) - advection of QGPV
-- `nBRk`: Ĵ(ψ, BR) - advection of wave real part
-- `nBIk`: Ĵ(ψ, BI) - advection of wave imaginary part
-
-# Arguments
-- `nqk, nBRk, nBIk`: Output arrays (spectral)
-- `u, v`: Real-space velocity arrays (precomputed)
-- `qk, BRk, BIk`: Input fields (spectral)
-- `G::RuntimeGeometry`: RuntimeGeometry struct
-- `plans`: FFT plans
-- `Lmask`: Dealiasing mask (true = keep mode, false = zero)
-
-# Algorithm
-For each field χ ∈ {q, BR, BI}:
-1. Transform χ̂ → χ (inverse FFT)
-2. Compute uχ and vχ (pointwise in real space)
-3. Transform back: (ûχ), (v̂χ)
-4. Compute divergence: ikₓ(ûχ) + ikᵧ(v̂χ)
-5. Apply dealiasing mask
-
-# Fortran Correspondence
-This matches `convol_waqg` in derivatives.f90.
-
-# Note
-The velocities u, v should be precomputed and passed in real space.
-"""
-function convol_waqg!(nqk, nBRk, nBIk, u, v, qk, BRk, BIk, G::RuntimeGeometry, plans; Lmask=nothing)
-    # Every input is read before any output is written, so an output may alias
-    # any of the inputs.
-    results = map((qk, BRk, BIk)) do field
-        _convol_advect!(similar(field), u, v, field, G, plans;
-                        Lmask=Lmask, use_real=true, workspace=nothing)
-    end
-    copyto!(nqk, results[1])
-    copyto!(nBRk, results[2])
-    copyto!(nBIk, results[3])
-    return nqk, nBRk, nBIk
-end
-
 #=
 The divergence-form advection has one implementation, in two steps that every
 caller shares: the advected field is dealiased and taken to physical space,
@@ -407,75 +355,6 @@ In terms of real/imaginary parts:
 =#
 
 """
-    refraction_waqg!(rBRk, rBIk, BRk, BIk, psik, G, plans; Lmask=nothing)
-
-Compute wave refraction term: B × ζ where ζ = ∇²ψ is relative vorticity.
-
-# Physical Interpretation
-Near-inertial waves are refracted by vorticity gradients:
-- Anticyclones (ζ < 0): Wave focusing, amplitude increase
-- Cyclones (ζ > 0): Wave defocusing, amplitude decrease
-
-This is the "wave capture" mechanism that traps NIWs in anticyclonic eddies.
-
-# Mathematical Form
-    refraction = B × ζ
-
-where ζ = ∇²ψ = -kₕ²ψ̂ in spectral space.
-
-# Output
-- `rBRk`: Real part of refraction term (spectral)
-- `rBIk`: Imaginary part of refraction term (spectral)
-
-# Algorithm
-1. Compute ζ̂ = -kₕ²ψ̂ (spectral)
-2. Transform ζ̂, B̂R, B̂I to real space
-3. Compute products: rBR = ζ × BR, rBI = ζ × BI
-4. Transform back and apply dealiasing
-
-# Fortran Correspondence
-This matches `refraction_waqg` in derivatives.f90.
-
-# Example
-```julia
-refraction_waqg!(rBR, rBI, BR, BI, psi, grid, plans; Lmask=L)
-# rBR, rBI now contain the refraction tendencies
-```
-"""
-function refraction_waqg!(rBRk, rBIk, BRk, BIk, ψₖ, G::RuntimeGeometry, plans; Lmask=nothing)
-    backend = get_backend(rBRk)
-    mask = _nonlinear_mask(Lmask, G, rBRk)
-
-    # Relative vorticity ζ = ∇²ψ = -kₕ²ψ̂
-    ζₖ = similar(ψₖ)
-    launch!(_vorticity_kernel!, backend, size(ζₖ), ζₖ, ψₖ, G.kx, G.ky, mask)
-
-    # Transform to real space
-    ζᵣ = _allocate_fft_dst(ζₖ, plans)
-    BRᵣ = _allocate_fft_dst(BRk, plans); BIᵣ = _allocate_fft_dst(BIk, plans)
-    BRk_f = similar(BRk)
-    BIk_f = similar(BIk)
-    dealias!(BRk_f, BRk, mask)
-    dealias!(BIk_f, BIk, mask)
-    fft_backward!(ζᵣ, ζₖ, plans)
-    fft_backward!(BRᵣ, BRk_f, plans)
-    fft_backward!(BIᵣ, BIk_f, plans)
-
-    # Products in real space: rB = ζ × B
-    rBRᵣ = similar(BRᵣ); rBIᵣ = similar(BIᵣ)
-    kernel_map!(_real_product, rBRᵣ, ζᵣ, BRᵣ)
-    kernel_map!(_real_product, rBIᵣ, ζᵣ, BIᵣ)
-
-    # Back to spectral; the normalized inverse transform leaves the products
-    # correctly scaled, so only dealias.
-    fft_forward!(rBRk, rBRᵣ, plans)
-    fft_forward!(rBIk, rBIᵣ, plans)
-    dealias!(rBRk, rBRk, mask)
-    dealias!(rBIk, rBIk, mask)
-    return rBRk, rBIk
-end
-
-"""
     refraction_waqg_B!(rBk, Bk, ψₖ, G, plans; Lmask=nothing)
 
 Compute wave refraction term ζ*B directly for complex B (YBJ+ path).
@@ -521,108 +400,6 @@ For dimensional equations where B has actual velocity units:
 The factor 1/f₀ converts the quadratic velocity-gradient terms to PV units.
 ================================================================================
 =#
-
-"""
-    compute_qw!(qwk, BRk, BIk, G, plans; f, Lmask=nothing)
-
-Compute wave feedback on mean flow: qʷ from wave field B.
-
-# Physical Interpretation
-The wave feedback qʷ represents how near-inertial waves modify the
-quasi-geostrophic flow. This is a key component of wave-mean flow
-interaction in the QG-YBJ+ model.
-
-# Mathematical Form (Xie & Vanneste 2015)
-For dimensional equations where B has velocity units [m/s]:
-
-    qʷ = (i/2f₀)J(B*, B) + (1/4f₀)∇²|B|²
-
-where:
-- B* is the complex conjugate of B
-- J(B*, B) = B*ₓBᵧ - B*ᵧBₓ is the Jacobian
-- |B|² = BR² + BI² is the wave energy density
-
-No separate wave-amplitude scaling is applied since B already has its actual
-dimensional amplitude. The Coriolis normalization 1/f₀ remains required.
-
-# Decomposition
-Let B = BR + i×BI. Then:
-- J(B*, B) = 2i(BRₓBIᵧ - BRᵧBIₓ) [purely imaginary]
-- ∇²|B|² = ∇²(BR² + BI²)
-
-The final qʷ is real-valued after combining terms.
-
-# Arguments
-- `qwk`: Output array for q̂ʷ (spectral)
-- `BRk, BIk`: Wave field components (spectral)
-- `G::RuntimeGeometry`: RuntimeGeometry struct
-- `plans`: FFT plans
-- `f`: Coriolis frequency f₀
-- `Lmask`: Dealiasing mask
-
-# Fortran Correspondence
-This is the dimensional counterpart of `compute_qw` in derivatives.f90. The
-legacy nondimensional amplitude factors are absent, while 1/f₀ is retained.
-
-# Example
-```julia
-compute_qw!(qw, BR, BI, grid, plans; f=f₀, Lmask=L)
-# qw now contains wave feedback term
-```
-"""
-function compute_qw!(qʷₖ, BRk, BIk, G::RuntimeGeometry, plans;
-                     f::Real, Lmask=nothing)
-    isfinite(f) && !iszero(f) ||
-        throw(ArgumentError("wave feedback requires a finite, nonzero Coriolis frequency"))
-    inv_f = convert(real(eltype(qʷₖ)), inv(float(f)))
-    backend = get_backend(qʷₖ)
-    mask = _nonlinear_mask(Lmask, G, qʷₖ)
-
-    # Prefilter inputs to avoid aliasing when upstream fields are not masked
-    BRk_f = similar(BRk)
-    BIk_f = similar(BIk)
-    dealias!(BRk_f, BRk, mask)
-    dealias!(BIk_f, BIk, mask)
-
-    # Derivatives of the prefiltered BR and BI
-    BRₓₖ = similar(BRk); BRᵧₖ = similar(BRk)
-    BIₓₖ = similar(BIk); BIᵧₖ = similar(BIk)
-    launch!(_gradient_kernel!, backend, size(BRk), BRₓₖ, BRᵧₖ, BRk_f, G.kx, G.ky,
-            KeepAllModes())
-    launch!(_gradient_kernel!, backend, size(BIk), BIₓₖ, BIᵧₖ, BIk_f, G.kx, G.ky,
-            KeepAllModes())
-
-    # Transform derivatives to real space
-    BRₓᵣ = _allocate_fft_dst(BRₓₖ, plans); BRᵧᵣ = _allocate_fft_dst(BRᵧₖ, plans)
-    BIₓᵣ = _allocate_fft_dst(BIₓₖ, plans); BIᵧᵣ = _allocate_fft_dst(BIᵧₖ, plans)
-    fft_backward!(BRₓᵣ, BRₓₖ, plans)
-    fft_backward!(BRᵧᵣ, BRᵧₖ, plans)
-    fft_backward!(BIₓᵣ, BIₓₖ, plans)
-    fft_backward!(BIᵧᵣ, BIᵧₖ, plans)
-
-    # J(B*, B) = 2i(BRₓBIᵧ - BRᵧBIₓ) is purely imaginary, so
-    # (i/2)J(B*, B) = BRᵧBIₓ - BRₓBIᵧ.
-    qʷᵣ = _allocate_fft_dst(qʷₖ, plans)
-    launch!(_jacobian_product_kernel!, backend, size(qʷᵣ),
-            qʷᵣ, BRᵧᵣ, BRₓᵣ, BIᵧᵣ, BIₓᵣ)
-
-    # |B|² = BR² + BI² for the ∇²|B|² term
-    BRᵣ = _allocate_fft_dst(BRk, plans); BIᵣ = _allocate_fft_dst(BIk, plans)
-    fft_backward!(BRᵣ, BRk_f, plans)
-    fft_backward!(BIᵣ, BIk_f, plans)
-    mag² = _allocate_fft_dst(BRk, plans)
-    kernel_map!(_split_magnitude², mag², BRᵣ, BIᵣ)
-
-    # Assemble qʷ = (1/f₀)[J_term + (1/4)∇²|B|²] with ∇² → -kₕ²
-    tempₖ = similar(BRk)
-    fft_forward!(tempₖ, mag², plans)
-    fft_forward!(qʷₖ, qʷᵣ, plans)
-    launch!(_wave_feedback_assembly_kernel!, backend, size(qʷₖ),
-            qʷₖ, tempₖ, G.kx, G.ky, mask, inv_f)
-    return qʷₖ
-end
-
-_split_magnitude²(BR, BI) = real(BR)^2 + real(BI)^2
 
 """
     compute_qw_complex!(qʷₖ, Bk, G, plans; f, Lmask=nothing)
@@ -775,12 +552,11 @@ end
 Hyperdiffusion provides numerical stability by damping small-scale noise.
 It uses higher powers of the Laplacian to be scale-selective.
 
-The model uses TWO hyperdiffusion operators:
+The default closure is `GridScaleHyperdiffusivity`, one operator whose
+coefficient is scaled to the grid so that the smallest retained scale is
+damped at a set rate. `HorizontalHyperdiffusivity` instead combines two
+fixed-coefficient operators,
     Dissipation = -ν₁(-∇²)^n₁ - ν₂(-∇²)^n₂
-
-Typical choices:
-- n₁ = 2 (biharmonic): Damps intermediate scales
-- n₂ = 6 (hyper-6): Sharp cutoff at grid scale
 
 The integrating factor method incorporates hyperdiffusion exactly:
     q(n+1) = exp(-λ×dt) × [time-stepped q without diffusion]
@@ -877,6 +653,6 @@ end
 end # module
 
 # Export nonlinear operators to main QGYBJplus module
-using .Nonlinear: jacobian_spectral!, convol_waqg!, convol_waqg_q!, convol_waqg_B!,
-                  refraction_waqg!, refraction_waqg_B!, compute_qw!, compute_qw_complex!,
+using .Nonlinear: jacobian_spectral!, convol_waqg_q!, convol_waqg_B!,
+                  refraction_waqg_B!, compute_qw_complex!,
                   dissipation_q_nv!, int_factor

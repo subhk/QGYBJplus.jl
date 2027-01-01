@@ -107,7 +107,14 @@ architecture(geometry::RuntimeGeometry) = geometry.architecture
 
 """Uniform vertical spacing used by the vertical stencils (1 for one level)."""
 vertical_spacing(geometry::RuntimeGeometry) =
-    geometry.nz > 1 ? geometry.z[2] - geometry.z[1] : one(geometry.dz)
+    geometry.nz > 1 ? geometry.dz : one(geometry.dz)
+
+# The derivative of the Nyquist cosine vanishes at every collocation node.
+# Only first derivatives of real fields need this convention.
+@inline function _real_derivative_wavenumber(wavenumbers, i)
+    n = length(wavenumbers)
+    @inbounds return iseven(n) && i == n ÷ 2 + 1 ? zero(eltype(wavenumbers)) : wavenumbers[i]
+end
 
 function _grid_bounds(bounds, name::String)
     bounds isa Tuple && length(bounds) == 2 ||
@@ -193,6 +200,8 @@ function RectilinearGrid(architecture::AbstractArchitecture=CPU(),
     z_bottom, z_top = z_input === nothing ? (-Lz, zero(T)) : T.(z_input)
 
     dx, dy, dz = Lx / nx, Ly / ny, Lz / nz
+    all(h -> isfinite(h) && h > 0, (dx, dy, dz)) ||
+        throw(ArgumentError("grid spacings must be finite and positive in $T"))
     x_nodes = T[x0 + (i - 1) * dx for i in 1:nx]
     y_nodes = T[y0 + (j - 1) * dy for j in 1:ny]
     z_faces = T[z_bottom + (k - 1) * dz for k in 1:(nz + 1)]
@@ -202,6 +211,14 @@ function RectilinearGrid(architecture::AbstractArchitecture=CPU(),
     z_nodes = T[(z_faces[k] + z_faces[k + 1]) / 2 for k in 1:nz]
     x_faces = T[x0 + (i - 1) * dx for i in 1:(nx + 1)]
     y_faces = T[y0 + (j - 1) * dy for j in 1:(ny + 1)]
+
+    # Large offsets can round adjacent coordinates to the same number.
+    for (axis, faces) in (("x", x_faces), ("y", y_faces), ("z", z_faces))
+        all(isfinite, faces) && all(k -> faces[k] < faces[k+1], 1:length(faces)-1) ||
+            throw(ArgumentError("$T cannot resolve the $axis faces at these bounds"))
+    end
+    all(k -> z_faces[k] < z_nodes[k] < z_faces[k+1], 1:nz) ||
+        throw(ArgumentError("$T cannot resolve the vertical cell centres at these bounds"))
 
     kx = _spectral_wavenumbers(T, nx, Lx)
     ky = _spectral_wavenumbers(T, ny, Ly)

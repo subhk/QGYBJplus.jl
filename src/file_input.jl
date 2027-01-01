@@ -208,6 +208,9 @@ const _AXIS_DIMENSION_NAMES = (
     z=("z", "zc", "z_c", "depth", "level", "lev", "nz"),
 )
 
+"""Dimension names that mean time, which is never one of a field's axes."""
+const _TIME_DIMENSION_NAMES = ("time", "t", "times", "nt", "time_counter", "ocean_time")
+
 function _axis_of(dimension)
     name = lowercase(dimension)
     for axis in (:x, :y, :z)
@@ -239,7 +242,8 @@ end
 """
 The permutation that puts a NetCDF field in z-x-y order: from its dimension
 names when they name the axes (x, y, z or depth, and common alternatives;
-with two named, the third is the remaining axis), or else from `layout`.
+with two named, the third is the remaining axis, unless it is a time), or
+else from `layout`.
 """
 function _zxy_permutation(dimensions, layout, description)
     axes = map(_axis_of, dimensions)
@@ -248,6 +252,12 @@ function _zxy_permutation(dimensions, layout, description)
         "the dimensions ($(join(dimensions, ", "))) of $description name an axis twice"))
     if length(known) == 2
         remaining = only(setdiff((:x, :y, :z), known))
+        unnamed = dimensions[findfirst(isnothing, axes)]
+        # Several times of a field with one axis missing are not that axis.
+        lowercase(unnamed) in _TIME_DIMENSION_NAMES && throw(ArgumentError(
+            "$description has dimensions ($(join(dimensions, ", "))): " *
+            "$unnamed is not the $remaining axis, and a field needs x, y, " *
+            "and z"))
         axes = map(axis -> axis === nothing ? remaining : axis, axes)
     elseif length(known) == 1
         throw(ArgumentError(
@@ -273,8 +283,10 @@ const _AXIS_COORDINATE_NAMES = (
 
 """
 The coordinate vectors `(; x, y, z)` stored beside a field, z as heights in
-the grid's coordinates, or `nothing` when the field has no vertical
-coordinate and so is taken to be on the grid as it is stored. NetCDF vectors
+the grid's coordinates, or `nothing` when the field has neither a vertical
+coordinate nor both horizontal ones and so is taken to be on the grid as it
+is stored. A field with both horizontal coordinates but no vertical one is
+at the grid's own levels. NetCDF vectors
 must use the field's dimension for their axis, with the dimension's own
 coordinate variable preferred. JLD2 vectors name no dimension. A field with
 a vertical coordinate but without both horizontal ones, such as one on
@@ -299,11 +311,16 @@ function _stored_coordinates(variables, matches_dimension, read, direction, loca
         return nothing
     end
     names = map(coordinate_name, (x=:x, y=:y, z=:z))
-    names.z === nothing && return nothing
+    both_horizontal = names.x !== nothing && names.y !== nothing
+    names.z === nothing && !both_horizontal && return nothing
     values(name) = _real_values(read(name), name, location)
-    horizontal = names.x === nothing || names.y === nothing ?
-        (x=collect(Float64, grid.x), y=collect(Float64, grid.y)) :
-        (x=values(names.x), y=values(names.y))
+    horizontal = both_horizontal ?
+        (x=values(names.x), y=values(names.y)) :
+        (x=collect(Float64, grid.x), y=collect(Float64, grid.y))
+    # Horizontal coordinates alone place the field in x and y; its levels
+    # are then the grid's own.
+    names.z === nothing &&
+        return merge(horizontal, (z=collect(Float64, grid.z),))
     top = Float64(last(grid.z_faces))
     heights = _field_heights(lowercase(names.z), values(names.z), top,
                              direction(names.z))

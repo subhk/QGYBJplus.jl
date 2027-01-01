@@ -171,6 +171,22 @@ end
     end
 end
 
+@testset "Emulated GPU handles a zero Helmholtz pivot in place" begin
+    grid = RectilinearGrid(EMULATED_GPU, Float32; size=(8, 8, 2), extent=(2π, 2π, 2))
+    model = QGYBJModel(; grid, verbose=false)
+    try
+        expected = zeros(ComplexF32, 2, 8, 8)
+        expected[:, 2, 1] .= (1 + 2im, 2 - im)
+        values = zero(expected)
+        values[:, 2, 1] = [0 -1; 3 -4] * expected[:, 2, 1]
+        rhs = on_architecture(EMULATED_GPU, values)
+        invert_helmholtz!(rhs, rhs, model; a=ones(2), b=fill(-4., 2))
+        @test Array(rhs) ≈ expected
+    finally
+        finalize_model!(model)
+    end
+end
+
 @testset "Emulated GPU Helmholtz preserves a long Float32 mode" begin
     nx, ny, nz = 8, 8, 100
     grid = RectilinearGrid(EMULATED_GPU, Float32; size=(nx, ny, nz),

@@ -32,7 +32,8 @@ restored run keeps the original output times.
 A run never silently replaces files already in its output directory. A
 simulation restored from a state file (see [Restart](@ref io-restart))
 continues the numbering when the output directory contains the checkpoint
-it loaded. Any state files after that checkpoint, or all state files when
+it loaded, or, for a simulation restored from a copy of the checkpoint, the
+file of the same series at the restart time. Any state files after that checkpoint, or all state files when
 the checkpoint is absent, require `NetCDFOutput(...; overwrite=true)` to
 replace.
 
@@ -55,8 +56,15 @@ The directory contains `wave_KE.nc`, `wave_PE.nc`, `wave_CE.nc`,
 independent location with
 `EnergyDiagnosticsOutput(path="energies", schedule=TimeInterval(600.0))`.
 The files are rewritten during the run, at most every ten seconds of wall
-time, and once more when it ends, so a run that is stopped early keeps its
-series. A restored simulation appends to the series already there. When
+time, whenever a state file is written, and once more when it ends, so a run
+that is stopped early keeps its series and a run restarted from any state
+file finds the series complete up to it. A run that is killed loses only the
+records since the last of those writes; restoring a series that ends before
+the restart time warns of the gap. Each simulation writes a shared `series_id` attribute to its state
+and energy files. A restored simulation inherits the checkpoint's ID and
+can append to a matching energy series, even in a separate directory.
+If either ID is missing or the IDs differ, choose a new diagnostics path
+or pass `overwrite=true` to start a new series at the restart time. When
 `diagnostics` is a schedule and the run replaces state files from another
 run, it starts a new energy series as well. Replacing a series needs
 `overwrite=true` (which a schedule passed as
@@ -155,8 +163,10 @@ A `FixedFlow` model takes its prescribed streamfunction from the file (state
 files of such models store it as `psi_hat_real` and `psi_hat_imag`, and older
 files' `psi` serves too); an evolving flow is inverted from q.
 
-The restart dimensions, domain extent, wave formulation, and generalized-PV
-convention must match the receiving model; a different `f0` or `N²` profile
+The restart dimensions, domain extent, grid coordinates, wave formulation,
+and generalized-PV convention must match the receiving model. In particular,
+use the original horizontal origin and vertical bounds. Changing `centered`
+shifts the Fourier phases relative to the grid. A different `f0` or `N²` profile
 is allowed but warns, since it changes the flow inverted from q. Older
 snapshots without the metadata remain readable. Diagnostic arrays are
 reconstructed after the prognostic fields are copied onto the model's

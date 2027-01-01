@@ -268,3 +268,39 @@ end
     @test !isempty(errors)
     @test !isdefined(QGYBJplus, :create_stratification_profile)
 end
+
+@testset "FieldFile places a field by x and y alone" begin
+    # Horizontal coordinates without a vertical one were ignored, so a field
+    # stored with y descending was read flipped.
+    grid = RectilinearGrid(size=(8, 8, 4), extent=(1.0, 1.0, 1.0))
+    model = QGYBJModel(grid=grid, coriolis=FPlane(f=1.0), flow=FixedFlow(),
+                       stratification=ConstantStratification(N²=1.0), verbose=false)
+    nx, ny, nz = grid.size
+    xyz = [sin(2π * x) * (1 + 0.5sin(2π * y)) * (1 + 0.1k)
+           for x in grid.x, y in grid.y, k in 1:nz]
+    mktempdir() do directory
+        path = write_field(joinpath(directory, "flipped.nc"),
+                           [("x", nx), ("y", ny), ("z", nz)], reverse(xyz; dims=2);
+                           coordinates=(("x", collect(grid.x)),
+                                        ("y", reverse(collect(grid.y)))))
+        set!(model; ψ=FieldFile(path, "field"), pv_method=:none)
+        @test physical_values(model.fields.psi) ≈ permutedims(xyz, (3, 1, 2))
+    end
+end
+
+@testset "A time dimension is not a missing axis" begin
+    # ssh(x, y, time) with as many times as the model has levels was read
+    # as a field, with time for depth.
+    grid = RectilinearGrid(size=(8, 8, 4), extent=(1.0, 1.0, 1.0))
+    model = QGYBJModel(grid=grid, coriolis=FPlane(f=1.0), flow=FixedFlow(),
+                       stratification=ConstantStratification(N²=1.0), verbose=false)
+    nx, ny, nz = grid.size
+    mktempdir() do directory
+        for name in ("time", "Time", "t")
+            path = write_field(joinpath(directory, "series_$name.nc"),
+                               [("x", nx), ("y", ny), (name, nz)], rand(nx, ny, nz))
+            @test_throws ArgumentError set!(model; ψ=FieldFile(path, "field"),
+                                            pv_method=:none)
+        end
+    end
+end

@@ -275,10 +275,36 @@ function _configure_output!(simulation::Simulation; output=nothing,
         options.diagnostics_interval = diagnostic_schedule.interval
     elseif diagnostic_schedule isa TimeInterval
         options.diagnostics_interval =
-            max(1, round(Int, diagnostic_schedule.interval / _time_step(simulation)))
+            _iterations_in(diagnostic_schedule, _time_step(simulation))
     elseif diagnostic_schedule isa Integer && !(diagnostic_schedule isa Bool)
         options.diagnostics_interval = Int(diagnostic_schedule)
     end
+    return simulation
+end
+
+_iterations_in(schedule::TimeInterval, Δt) = max(1, round(Int, schedule.interval / Δt))
+
+_schedule_of(specification) = specification isa AbstractSchedule ? specification :
+    specification isa Union{NetCDFOutput, EnergyDiagnosticsOutput} ?
+    specification.schedule : nothing
+
+# The intervals worked out from a schedule and the time step follow a new time
+# step: the iterations between progress reports under a diagnostics
+# `TimeInterval`, and the seconds between saves under an output
+# `IterationInterval`. A `diagnostics_interval` given to `run!` is not what the
+# old time step gives, and stays as it is.
+function _follow_time_step!(simulation::Simulation, previous_Δt)
+    Δt = _time_step(simulation)
+    Δt == previous_Δt && return simulation
+    options = simulation.run_options
+    schedule = _schedule_of(options.diagnostics)
+    if schedule isa TimeInterval &&
+       options.diagnostics_interval == _iterations_in(schedule, previous_Δt)
+        options.diagnostics_interval = _iterations_in(schedule, Δt)
+    end
+    schedule = _schedule_of(options.output)
+    schedule isa IterationInterval &&
+        (options.save_interval = schedule.interval * Δt)
     return simulation
 end
 
@@ -305,6 +331,9 @@ function Simulation(model::QGYBJModel; Δt::Real=1.0, stop_time=nothing,
         nothing,
         particle_output,
         nothing,
+        nothing,
+        nothing,
+        _new_series_id(),
         Ready,
     )
     _configure_time_stepping!(simulation; stop_time, stop_iteration)
@@ -335,7 +364,6 @@ function set_mean_flow!(owner::Union{QGYBJModel, Simulation};
 
     _assert_mutable(owner)
     model = _model(owner)
-    _state_changed!(model)
     _check_pv_method(model, pv_method; sets_flow=true)
     grid = model.runtime.geometry
     geometry = model.grid
@@ -349,25 +377,27 @@ function set_mean_flow!(owner::Union{QGYBJModel, Simulation};
         # User functions are evaluated on the host and checked like an array
         # before ψ changes, then copied to the model's architecture and
         # transformed there.
-        _assign_values!(fields.psi, model, _function_values(model, psi_func))
+        psi = _initial_spectrum(model, _function_values(model, psi_func))
     elseif method === :random
         verbose &&
             println("Setting random mean flow: rms velocity=$amplitude, slope=$spectral_slope")
         weights = profile === nothing ? nothing : [profile(z) for z in geometry.z]
-        init_random_psi!(fields.psi, grid, amplitude;
+        psi = similar(fields.psi)
+        init_random_psi!(psi, grid, amplitude;
                          slope=spectral_slope, seed, seed_offset=0,
                          profile=weights)
+        _check_initial_spectrum(psi)
     else
         throw(ArgumentError("method must be :function or :random"))
     end
 
-    _rebuild_total_q_from_psi!(fields, model, pv_method)
-    compute_velocities!(model; compute_w=false)
+    copyto!(fields.psi, psi)
+    _refresh_flow_diagnostics!(model, pv_method)
     return owner
 end
 
 """
-    set_surface_waves!(owner; amplitude, surface_depth, profile=:gaussian, pv_method=:qg, verbose=true)
+    set_surface_waves!(owner; amplitude, surface_depth, profile=:gaussian, pv_method=nothing, verbose=true)
 
 Set a horizontally uniform, surface-confined wave envelope B, as
 [`SurfaceWave`](@ref) does in [`set!`](@ref): `amplitude` times
@@ -380,54 +410,40 @@ function set_surface_waves!(owner::Union{QGYBJModel, Simulation};
     amplitude::Real,
     surface_depth::Real,
     profile::Symbol=:gaussian,
-    pv_method::Symbol=:qg,
+    pv_method::Union{Symbol, Nothing}=nothing,
     verbose::Bool=true)
 
-    isfinite(amplitude) || throw(ArgumentError("amplitude must be finite"))
-    surface_depth > 0 ||
-        throw(ArgumentError("surface_depth must be positive (got $surface_depth)"))
-    profile in (:gaussian, :exponential) ||
-        throw(ArgumentError("profile must be :gaussian or :exponential"))
+    wave = SurfaceWave(; amplitude, scale=surface_depth, profile)
+    return set!(owner; waves=wave, pv_method, verbose)
+end
 
-    _assert_mutable(owner)
-    model = _model(owner)
-    _state_changed!(model)
-    _check_pv_method(model, pv_method; sets_flow=false)
-    runtime = model.runtime
+function _initial_spectrum(model::QGYBJModel, wave::SurfaceWave; verbose=false)
     geometry = model.grid
-    fields = model.fields
-    plans = runtime.plans
     verbose &&
-        println("Setting surface waves: amplitude=$amplitude, scale=$surface_depth")
+        println("Setting surface waves: amplitude=$(wave.amplitude), scale=$(wave.scale)")
 
     nx, ny, nz = geometry.size
-    B_host = Array{eltype(fields.B)}(undef, nz, nx, ny)
-    T = real(eltype(B_host))
-    dz = geometry.dz
-    # Depth below the lid, which need not be at z = 0.
+    # Only the horizontal mean is nonzero. Include the forward FFT's
+    # normalization before checking the result in the model's precision.
+    B_host = zeros(eltype(model.fields.B), nz, nx, ny)
     top = last(geometry.z_faces)
     for k in 1:nz
-        depth = max(zero(T), top - geometry.z[k] - dz / 2)
-        vertical_profile = profile === :gaussian ?
-            exp(-(depth^2) / surface_depth^2) : exp(-depth / surface_depth)
-        B_host[k, :, :] .= complex(T(amplitude) * vertical_profile)
+        d = (top - geometry.z_faces[k+1]) / wave.scale
+        vertical_profile = wave.profile === :gaussian ? exp(-d^2) : exp(-d)
+        B_host[k, 1, 1] = wave.amplitude * vertical_profile * (nx * ny)
     end
-    copyto!(fields.B, B_host)
-    fft_forward!(fields.B, fields.B, plans)
-    _refresh_wave_diagnostics!(model;
-        rebuild_total_q=true, pv_method, project=true)
-    return owner
+    return on_architecture(architecture(model), _check_initial_spectrum(B_host))
 end
 
 """
-    set_exponential_surface_waves!(owner; amplitude, efold_depth, pv_method=:qg, verbose=true)
+    set_exponential_surface_waves!(owner; amplitude, efold_depth, pv_method=nothing, verbose=true)
 
 [`set_surface_waves!`](@ref) with the exponential profile
 `amplitude * exp(-d/efold_depth)`.
 """
 function set_exponential_surface_waves!(owner::Union{QGYBJModel, Simulation};
     amplitude::Real, efold_depth::Real,
-    pv_method::Symbol=:qg, verbose::Bool=true)
+    pv_method::Union{Symbol, Nothing}=nothing, verbose::Bool=true)
     return set_surface_waves!(owner; amplitude, surface_depth=efold_depth,
                               profile=:exponential, pv_method, verbose)
 end
@@ -526,12 +542,20 @@ function _function_values(model::QGYBJModel, source)
     return _initial_values(model, FieldArray(values))
 end
 
-"""Store initial `values` (from `_initial_values`) as the spectral `destination`."""
-function _assign_values!(destination, model::QGYBJModel, initial)
-    copy_from_host!(destination, initial.values)
+function _check_initial_spectrum(values)
+    all(isfinite, values) || throw(ArgumentError(
+        "initial field has non-finite values in the model's precision ($(eltype(values)))"))
+    return values
+end
+
+"""Convert and transform a private copy before changing any live field."""
+function _initial_spectrum(model::QGYBJModel, initial)
+    values = convert(Array{eltype(model.fields.B)}, initial.values)
+    _check_initial_spectrum(values)
+    spectrum = on_architecture(architecture(model), values)
     initial.space === :physical &&
-        fft_forward!(destination, destination, model.runtime.plans)
-    return destination
+        fft_forward!(spectrum, spectrum, model.runtime.plans)
+    return _check_initial_spectrum(spectrum)
 end
 
 function _rebuild_total_q_from_psi!(fields::ModelFields,
@@ -551,21 +575,54 @@ function _rebuild_total_q_from_psi!(fields::ModelFields,
     pv_method === :none && return fields
 
     options = ETDModelOptions(model.physics, model.numerics)
-    if _wave_feedback_enabled(options)
-        with_scratch(runtime.workspace) do
-            qwave = scratch_like(runtime.workspace, fields.q)
-            compute_qw_complex!(qwave, fields.B, runtime.geometry,
-                runtime.plans; f=options.f, Lmask=runtime.dealias_mask,
-                workspace=runtime.workspace)
-            kernel_map!(+, fields.q, fields.q, qwave)
-        end
+    _wave_feedback_enabled(options) && _combine_wave_pv!(+, fields, model, options)
+    return fields
+end
+
+"""Set q to `combine(q, qʷ)`, with qʷ the wave PV of the envelope `fields.B`."""
+function _combine_wave_pv!(combine, fields::ModelFields, model::QGYBJModel,
+    options::ETDModelOptions)
+
+    runtime = model.runtime
+    with_scratch(runtime.workspace) do
+        qwave = scratch_like(runtime.workspace, fields.q)
+        compute_qw_complex!(qwave, fields.B, runtime.geometry,
+            runtime.plans; f=options.f, Lmask=runtime.dealias_mask,
+            workspace=runtime.workspace)
+        kernel_map!(combine, fields.q, fields.q, qwave)
     end
     return fields
 end
 
+"""
+Assign `B` as the wave envelope and rebuild what follows from it. With a
+`pv_method`, a model with wave feedback rebuilds q from ψ by that rule (see
+`_refresh_wave_diagnostics!`). With `nothing` it keeps its balanced flow,
+whatever rule set it: only the wave part of q changes, from the wave PV of
+the old envelope to that of the new, and ψ stays as it is.
+"""
+function _set_wave_envelope!(model::QGYBJModel, B, pv_method::Union{Symbol, Nothing})
+    fields = model.fields
+    if pv_method !== nothing
+        copyto!(fields.B, B)
+        return _refresh_wave_diagnostics!(model; rebuild_total_q=true, pv_method)
+    end
+    options = ETDModelOptions(model.physics, model.numerics)
+    feedback = _wave_feedback_enabled(options)
+    feedback && _combine_wave_pv!(-, fields, model, options)
+    copyto!(fields.B, B)
+    feedback && _combine_wave_pv!(+, fields, model, options)
+    _state_changed!(model)
+    return _refresh_wave_diagnostics!(model)
+end
+
 function _refresh_flow_diagnostics!(model::QGYBJModel, pv_method::Symbol)
+    _state_changed!(model)
     _rebuild_total_q_from_psi!(model.fields, model, pv_method)
     compute_velocities!(model; compute_w=false)
+    # In original YBJ the solvability constraint fixes the depth mean of A
+    # using the flow, even when the envelope itself has not changed.
+    model.physics.formulation isa YBJ && _refresh_wave_diagnostics!(model)
     return model
 end
 
@@ -574,24 +631,19 @@ Rebuild the wave amplitude `A` (and `C = A_z`) from `B` by the formulation's
 relation; ψ, u, v, and w are only read. The `YBJ()` recovery uses the
 balanced flow, which it takes from q as a step diagnoses it (see
 `_diagnosed_psi`) rather than from `fields.psi`: A then does not depend on
-whether ψ has been inverted since q last changed. Only
-a new initial condition (`project=true`) is restricted to the envelopes a
-wave amplitude can produce; a refresh for diagnostics, output, or a restart
-leaves the prognostic `B` untouched, so that it never changes the solution.
+whether ψ has been inverted since q last changed. Initial conditions are
+projected before assignment. This refresh leaves the prognostic `B` untouched.
 With `rebuild_total_q`, a model with wave feedback rebuilds q for the new
 waves, or, when `pv_method=:none` keeps q, inverts the flow from it again.
 """
 function _refresh_wave_diagnostics!(fields::ModelFields,
     model::QGYBJModel; rebuild_total_q::Bool=false,
-    pv_method::Symbol=:qg, project::Bool=false)
+    pv_method::Symbol=:qg)
 
     context = _operator_context(model)
     options = ETDModelOptions(model.physics, model.numerics)
     fields === model.fields &&
-        (project || rebuild_total_q ? _state_changed!(model) :
-                                      _diagnostics_changed!(model))
-    project && _project_initial_envelope!(fields, context.grid, options,
-                                          context.mask, context.workspace)
+        (rebuild_total_q ? _state_changed!(model) : _diagnostics_changed!(model))
     if rebuild_total_q && _wave_feedback_enabled(options)
         _rebuild_total_q_from_psi!(fields, model, pv_method)
         # A kept q holds the new wave PV, so the balanced flow changes.
@@ -617,19 +669,23 @@ function _refresh_wave_diagnostics!(fields::ModelFields,
 end
 
 """
-Restrict `fields.B` to what a wave amplitude can produce (see
+Restrict `B` to what a wave amplitude can produce (see
 `_project_wave_envelope!`), warning if nothing is left: a depth-uniform
 envelope carries no wave velocity in either YBJ formulation. Subtract the
 mean relative to a level of the column so that a resolved depth variation
 survives even when the part being removed is much larger. Returns whether
 the envelope was removed.
 """
-function _project_initial_envelope!(fields::ModelFields, grid, options, mask,
-                                    workspace)
-    before = maximum(abs, fields.B)
-    _project_wave_envelope!(fields.B, grid, options, mask, workspace;
+function _project_initial_envelope!(B, model::QGYBJModel)
+    context = _operator_context(model)
+    options = ETDModelOptions(model.physics, model.numerics)
+    before = maximum(abs, B)
+    _project_wave_envelope!(B, context.grid, options, context.mask, context.workspace;
                             reference_centered=true)
-    removed = before > 0 && iszero(maximum(abs, fields.B))
+    after = maximum(abs, B)
+    isfinite(after) || throw(ArgumentError(
+        "removing the wave depth mean produced non-finite values in $(eltype(B))"))
+    removed = before > 0 && iszero(after)
     if removed
         @warn "The wave envelope is uniform in depth and was removed: B = L⁺A " *
               "(or LA) has zero depth mean in the horizontally uniform column " *
@@ -645,7 +701,7 @@ function _refresh_wave_diagnostics!(model::QGYBJModel; kwargs...)
 end
 
 """
-    set!(owner; ψ, ζ, mean_flow, pv_method=:qg, waves, B, particles)
+    set!(owner; ψ, ζ, mean_flow, pv_method=nothing, waves, B, particles)
 
 Set declarative initial conditions on a model or its simulation.
 
@@ -653,8 +709,12 @@ The mean flow is given by its streamfunction `ψ` (or `psi`, or
 `mean_flow`, which also takes a `RandomStreamfunction`) or by its relative
 vorticity `ζ` (or `zeta`), from which ψ follows by inverting `∇ₕ²ψ = ζ` at
 each level. `pv_method` selects how the potential vorticity follows from ψ:
-`:qg`, `:barotropic`, or `:none`. `B` (or `waves`, which also takes a
-`SurfaceWave`) sets the wave envelope. `ψ` and `ζ` may be functions of
+`:qg` (the default for a call that sets the flow), `:barotropic`, or `:none`.
+`B` (or `waves`, which also takes a `SurfaceWave`) sets the wave envelope. A
+call that sets only the waves keeps the flow as it is: with wave feedback,
+the wave part of q is replaced and the balanced part, whatever rule set it,
+is left alone. Give such a call a `pv_method` to rebuild q from ψ by that
+rule instead. `ψ` and `ζ` may be functions of
 `(x, y, z)`; all three may be arrays on the model's grid,
 [`FieldArray`](@ref)s, or [`FieldFile`](@ref)s. `particles` takes a
 [`ParticleConfig`](@ref) or [`ParticleConfig3D`](@ref) (see
@@ -667,21 +727,24 @@ rejected call leaves the model as it was.
 function set!(owner::Union{QGYBJModel, Simulation};
     ψ=nothing, psi=nothing, mean_flow=nothing,
     ζ=nothing, zeta=nothing,
-    pv_method::Symbol=:qg,
+    pv_method::Union{Symbol, Nothing}=nothing,
     waves=nothing, B=nothing,
     particles=nothing,
     verbose::Bool=false)
 
     _assert_mutable(owner)
     model = _model(owner)
-    _state_changed!(model)
     flow = _first_notnothing(mean_flow, ψ, psi)
     vorticity = _first_notnothing(ζ, zeta)
     wave = _first_notnothing(waves, B)
     flow !== nothing && vorticity !== nothing &&
         throw(ArgumentError("give the mean flow by ψ or by ζ, not both"))
-    _check_pv_method(model, pv_method;
-                     sets_flow=flow !== nothing || vorticity !== nothing)
+    sets_flow = flow !== nothing || vorticity !== nothing
+    flow_method = pv_method === nothing ? :qg : pv_method
+    # Waves set with a flow follow that flow's rule; alone, they keep q's
+    # balanced part unless a rule is asked for (see `_set_wave_envelope!`).
+    wave_method = sets_flow ? flow_method : pv_method
+    _check_pv_method(model, flow_method; sets_flow)
     vorticity === nothing ||
         vorticity isa Union{Function, AbstractArray, FieldArray, FieldFile} ||
         throw(ArgumentError("ζ must be a function, array, FieldArray, or FieldFile"))
@@ -701,32 +764,29 @@ function set!(owner::Union{QGYBJModel, Simulation};
                        _vorticity_values(model, vorticity)
     flow_values = flow isa Union{AbstractArray, FieldArray, FieldFile} ?
                   _initial_values(model, flow) : nothing
-    wave_values = wave isa Union{AbstractArray, FieldArray, FieldFile} ?
-                  _initial_values(model, wave) : nothing
+    wave_spectrum = if wave isa SurfaceWave
+        _initial_spectrum(model, wave; verbose)
+    elseif wave !== nothing
+        _initial_spectrum(model, _initial_values(model, wave))
+    end
+    wave_spectrum === nothing || _project_initial_envelope!(wave_spectrum, model)
     tracker = particles === nothing ? nothing :
               _new_particle_tracker(model, particles)
 
     vorticity_values === nothing ||
-        _set_vorticity!(model, vorticity_values, pv_method)
+        _set_vorticity!(model, vorticity_values, flow_method)
     if flow isa Function
-        set_mean_flow!(owner; psi_func=flow, pv_method, verbose)
+        set_mean_flow!(owner; psi_func=flow, pv_method=flow_method, verbose)
     elseif flow isa RandomStreamfunction
-        set_mean_flow!(owner; method=:random, pv_method,
+        set_mean_flow!(owner; method=:random, pv_method=flow_method,
             amplitude=flow.amplitude, spectral_slope=flow.spectral_slope,
             seed=flow.seed, profile=flow.profile, verbose)
     elseif flow_values !== nothing
-        _assign_values!(model.fields.psi, model, flow_values)
-        _refresh_flow_diagnostics!(model, pv_method)
+        copyto!(model.fields.psi, _initial_spectrum(model, flow_values))
+        _refresh_flow_diagnostics!(model, flow_method)
     end
-    if wave isa SurfaceWave
-        set_surface_waves!(owner; amplitude=wave.amplitude,
-                           surface_depth=wave.scale,
-                           profile=wave.profile, pv_method, verbose)
-    elseif wave_values !== nothing
-        _assign_values!(model.fields.B, model, wave_values)
-        _refresh_wave_diagnostics!(model;
-            rebuild_total_q=true, pv_method, project=true)
-    end
+    wave_spectrum === nothing ||
+        _set_wave_envelope!(model, wave_spectrum, wave_method)
     if tracker !== nothing
         model.particles = tracker
         owner isa Simulation &&
@@ -751,9 +811,9 @@ inverting `∇ₕ²ψ = ζ` level by level, then rebuild q and the velocities as
 a streamfunction.
 """
 function _set_vorticity!(model::QGYBJModel, initial, pv_method::Symbol)
-    psi = model.fields.psi
-    _assign_values!(psi, model, initial)
+    psi = _initial_spectrum(model, initial)
     compute_psi_from_vorticity!(psi, model.runtime.geometry)
+    copyto!(model.fields.psi, _check_initial_spectrum(psi))
     _refresh_flow_diagnostics!(model, pv_method)
     return model
 end
@@ -792,7 +852,7 @@ amplitude asked for.
 const _PACKET_RESCALE_LIMIT = 0.1
 
 """
-    set_wave_packet!(owner; amplitude, kx, ky, sigma_k, center=nothing, z_center=nothing, z_width=nothing, pv_method=:qg)
+    set_wave_packet!(owner; amplitude, kx, ky, sigma_k, center=nothing, z_center=nothing, z_width=nothing, pv_method=nothing)
 
 Set the wave envelope B to a Gaussian wave packet: a plane wave of
 wavenumber `(2π kx/Lx, 2π ky/Ly)` (`kx` and `ky` are integer mode indices)
@@ -808,18 +868,19 @@ that is nearly uniform in depth loses most of itself to that restriction
 scaling up what is left would set its vertical residual instead; such a
 packet, with less than a tenth of its amplitude left, is not scaled, and a
 warning gives the amplitude that was set. The packet involves no randomness.
+With wave feedback the flow is kept and only the wave part of q is replaced;
+a `pv_method` rebuilds q from ψ by that rule instead (see [`set!`](@ref)).
 """
 function set_wave_packet!(owner::Union{QGYBJModel, Simulation};
     amplitude::Real, kx::Int, ky::Int, sigma_k::Real,
     center=nothing,
     z_center::Union{Real, Nothing}=nothing,
     z_width::Union{Real, Nothing}=nothing,
-    pv_method::Symbol=:qg)
+    pv_method::Union{Symbol, Nothing}=nothing)
 
     _assert_mutable(owner)
     model = _model(owner)
-    _state_changed!(model)
-    _check_pv_method(model, pv_method; sets_flow=false)
+    pv_method === nothing || _check_pv_method(model, pv_method; sets_flow=false)
     runtime = model.runtime
     grid = runtime.geometry
     z_c = z_center === nothing ? grid.Lz / 2 : z_center
@@ -827,8 +888,7 @@ function set_wave_packet!(owner::Union{QGYBJModel, Simulation};
 
     packet = create_wave_packet(grid, kx, ky, sigma_k, amplitude;
                                 center, z_center=z_c, z_width=z_w)
-    B = model.fields.B
-    copy_from_host!(B, packet)
+    B = _initial_spectrum(model, (values=packet, space=:spectral))
     # The restriction lowers the packet's peak, so B is scaled back to
     # `amplitude` before the diagnostics are rebuilt from it. That holds for
     # a packet the restriction mostly keeps. What it leaves of a packet that
@@ -836,15 +896,12 @@ function set_wave_packet!(owner::Union{QGYBJModel, Simulation};
     # round-off), which scaling up would make the envelope; it stays as it
     # is, and an envelope that is removed (see `_project_initial_envelope!`)
     # stays removed.
-    context = _operator_context(model)
-    options = ETDModelOptions(model.physics, model.numerics)
     physical_peak() = with_scratch(runtime.workspace) do
         physical = scratch_like(runtime.workspace, B)
         maximum(abs, fft_backward!(physical, B, runtime))
     end
     before = physical_peak()
-    removed = _project_initial_envelope!(model.fields, context.grid, options,
-                                         context.mask, context.workspace)
+    removed = _project_initial_envelope!(B, model)
     peak = removed ? zero(before) : physical_peak()
     if peak >= _PACKET_RESCALE_LIMIT * before && peak > 0
         # B already has the sign of `amplitude`; only its size is restored.
@@ -857,7 +914,7 @@ function set_wave_packet!(owner::Union{QGYBJModel, Simulation};
               "max |B| = $peak, which was not scaled back to $(abs(amplitude)). " *
               "Give the packet more vertical structure (a smaller z_width)."
     end
-    _refresh_wave_diagnostics!(model; rebuild_total_q=true, pv_method)
+    _set_wave_envelope!(model, _check_initial_spectrum(B), pv_method)
     return owner
 end
 
@@ -905,6 +962,48 @@ function _apply_output_overrides!(simulation::Simulation;
     specification = NetCDFOutput(; path, schedule, fields, velocities,
                                  overwrite=current.overwrite)
     return _configure_output!(simulation; output=specification)
+end
+
+"""
+Hash of the prognostic fields, to tell whether anything has written to them.
+"""
+_state_fingerprint(model::QGYBJModel) =
+    hash(Array(model.fields.B), hash(Array(model.fields.q)))
+
+"""
+Where the first step of a run starts. A step ends with B projected, and
+projecting it again changes it by rounding, so a run restored from a
+checkpoint written after a step starts `:projected` when the model still
+holds exactly the restored q and B; any other run starts `:new`.
+"""
+function _restored_start(simulation::Simulation)
+    fingerprint = simulation.restart_fingerprint
+    simulation.restart_fingerprint = nothing
+    fingerprint === nothing && return :new
+    model = simulation.model
+    model.runtime.step_state === :new && return :new
+    return fingerprint == _state_fingerprint(model) ? :projected : :new
+end
+
+"""
+The time and iteration a run's clock counts from, as `t₀ + (n - n₀)Δt`. A run
+restored from a checkpoint keeps the origin of the run that wrote it, when
+its time step is the same and the restored clock stands on it, so that its
+times equal those of an uninterrupted run to the last bit. Any other run
+counts from where its clock stands.
+"""
+function _clock_origin!(simulation::Simulation)
+    clock = simulation.clock
+    Δt = _time_step(simulation)
+    origin = simulation.clock_origin
+    if origin !== nothing
+        time, iteration, step = origin
+        step == Δt && clock.iteration >= iteration &&
+            time + (clock.iteration - iteration) * Δt == clock.time &&
+            return time, iteration
+    end
+    simulation.clock_origin = (Float64(clock.time), clock.iteration, Float64(Δt))
+    return clock.time, clock.iteration
 end
 
 """
@@ -1009,7 +1108,9 @@ function run!(simulation::Simulation;
     run_wall_start = time_ns()
     saved = _run_settings(simulation)
     try
+        previous_Δt = _time_step(simulation)
         _configure_time_stepping!(simulation; Δt, stop_time, stop_iteration)
+        _follow_time_step!(simulation, previous_Δt)
         _configure_output!(simulation; output, diagnostics, verbose)
         _apply_output_overrides!(simulation;
             output_dir, save_interval, save_psi, save_waves, save_velocities)
@@ -1018,6 +1119,10 @@ function run!(simulation::Simulation;
             (options.diagnostics_interval = diagnostics_interval)
         options.diagnostics_interval > 0 ||
             throw(ArgumentError("diagnostics_interval must be positive"))
+        # A non-finite initial state must not reach the initial records, nor
+        # replace the files of an earlier run.
+        (any(_nonfinite, model.fields.q) || any(_nonfinite, model.fields.B)) &&
+            error("non-finite value detected in the initial model state")
         _prepare_run_output!(simulation)
     catch
         _restore_run_settings!(simulation, saved)
@@ -1034,7 +1139,10 @@ function run!(simulation::Simulation;
 
     simulation.state = Running
     try
-        _maybe_write_simulation_output!(simulation; initial=true)
+        first_start = _restored_start(simulation)
+        start_time, start_iteration = _clock_origin!(simulation)
+        _maybe_write_simulation_output!(simulation; initial=true,
+                                        projected=first_start === :projected)
         _maybe_record_simulation_diagnostics!(simulation; initial=true)
         # The particles take the run's time axis, then the velocity at the
         # start of the first particle step, also stored with the initial
@@ -1046,7 +1154,7 @@ function run!(simulation::Simulation;
 
         # The clock is t₀ + nΔt rather than a running sum, which would gather
         # rounding error every step and drift from the schedules.
-        start_time, start_iteration = simulation.clock.time, simulation.clock.iteration
+        # (see `_clock_origin!`)
         Δt_run = _time_step(simulation)
         # A step ends with B projected and ψ, u, v, and A diagnosed from it,
         # and nothing in this loop changes q or B, so each step starts from
@@ -1059,7 +1167,10 @@ function run!(simulation::Simulation;
         # on that record: outside it the fields can be written to directly,
         # which the model cannot see, so the first step starts from whatever
         # the model holds, and the records before it are rebuilt from q and B.
-        start = :new
+        # The one exception is a checkpoint restored and left untouched (see
+        # `_restored_start`), whose B is the step's and is not projected
+        # again, so that a restarted run repeats an uninterrupted one.
+        start = first_start
         while (simulation.stop_iteration === nothing ||
                simulation.clock.iteration < simulation.stop_iteration) &&
               _before_stop_time(simulation)
@@ -1090,7 +1201,8 @@ function run!(simulation::Simulation;
         rethrow()
     finally
         try
-            _finish_simulation_output!(simulation)
+            # Nothing has written to the fields since the last step.
+            _finish_simulation_output!(simulation; as_stepped=true)
         finally
             try
                 _finish_simulation_diagnostics!(simulation)
@@ -1161,10 +1273,6 @@ The inertial period `2π / |f|`; see [`inertial_period`](@ref).
 """
 get_inertial_period(model::QGYBJModel) = 2π / abs(model.physics.coriolis.f)
 get_inertial_period(simulation::Simulation) = get_inertial_period(simulation.model)
-get_duration(simulation::Simulation) = simulation.stop_time === nothing ?
-    simulation.stop_iteration * _time_step(simulation) : simulation.stop_time
-get_duration_ip(simulation::Simulation) =
-    get_duration(simulation) / get_inertial_period(simulation)
 
 function Base.summary(io::IO, simulation::Simulation)
     model = simulation.model

@@ -3,6 +3,14 @@ using JLD2
 using NCDatasets
 using QGYBJplus
 
+@testset "Invalid cell-centre stratification with valid faces" begin
+    grid = RectilinearGrid(size=(4, 4, 4), extent=(1., 1., 1.))
+    for bad in (NaN, Inf, -Inf)
+        profile = AnalyticalProfile(z -> z == last(grid.z) ? bad : 1.)
+        @test_throws ArgumentError QGYBJModel(; grid, stratification=profile, verbose=false)
+    end
+end
+
 @testset "File stratification coordinates" begin
     mktempdir() do directory
         path = joinpath(directory, "signed_z.nc")
@@ -249,4 +257,34 @@ end
     clamped = @test_logs (:warn, r"below √eps") a_ell_from_N2([1e-20, 1.0], 1.0)
     @test clamped[1] ≈ 1 / sqrt(eps(Float64))
     @test clamped[2] == 1
+end
+
+@testset "Analytic profiles check and promote their parameters" begin
+    @test_throws ArgumentError ExponentialProfile(0.02, -0.3, 0.001)
+    @test_throws ArgumentError ConstantN(-0.01)
+    @test_throws ArgumentError TanhProfile(0.01, 0.02, 100.0, 0.0)
+    @test_throws ArgumentError SkewedGaussian(1e-5, -1e-4, 100.0, 300.0, 1.0)
+    @test_throws ArgumentError SkewedGaussian(1e-5, 1e-4, 100.0, NaN, 1.0)
+    @test ExponentialProfile(1, 300, 2) isa ExponentialProfile{Float64}
+    @test TanhProfile(0.01, 0.02, 100, 10.0) isa TanhProfile{Float64}
+    @test ConstantN(1f0) isa ConstantN{Float32}
+    @test SkewedGaussian{Float32}(1e-5, 1e-4, 100, 300, 1) isa SkewedGaussian{Float32}
+    errors, _ = validate_stratification(range(1e-5, 1e-4; length=5))
+    @test isempty(errors)
+    errors, _ = validate_stratification(view([1e-5, -1e-5, 1e-5], 1:3))
+    @test !isempty(errors)
+end
+
+@testset "Buoyancy frequencies cannot be negative" begin
+    # N is squared, so a sign mistake passed for its magnitude.
+    @test_throws ArgumentError PiecewiseProfile([0.0, 100.0], [-0.01])
+    @test_throws ArgumentError PiecewiseProfile([0.0, 100.0], [NaN])
+    @test_throws ArgumentError evaluate_N2(
+        AnalyticalProfile(z -> -0.01; returns=:N), -10.0)
+    @test evaluate_N2(AnalyticalProfile(z -> 0.01; returns=:N), -10.0) ≈ 1e-4
+end
+
+@testset "A single level may have no stratification at its lid" begin
+    @test a_ell_from_N2([0.0], 2.0) == [4.0]
+    @test_throws ArgumentError a_ell_from_N2([0.0, 0.0], 2.0)
 end

@@ -191,7 +191,7 @@ WaveHyperdiffusivity(; coefficient::Real, order::Int=4) =
 Horizontal damping composed from explicit balanced-flow and wave components.
 
 The no-argument constructor keeps the fixed fourth- and twelfth-order
-coefficients that were the model's default before version 2.1: `(0.01, 10.0)`
+coefficients that were the model's default in earlier versions: `(0.01, 10.0)`
 for the flow and `(0.0, 10.0)` for the waves. Being fixed, they suit only
 grids of one size: at dimensional wavenumbers (kₕ ~ 10⁻⁴ m⁻¹) they damp
 nothing, and on a 2π domain they damp even kₕ = 1 within a tenth of a time
@@ -270,7 +270,20 @@ struct SurfaceWave{T}
     amplitude::T
     scale::T
     profile::Symbol
+
+    function SurfaceWave{T}(amplitude, scale, profile::Symbol) where T
+        a, s = T(amplitude), T(scale)
+        isfinite(a) && isfinite(s) ||
+            throw(ArgumentError("wave amplitude and scale must be finite"))
+        s > 0 || throw(ArgumentError("wave scale must be positive (got $scale)"))
+        profile in (:gaussian, :exponential) ||
+            throw(ArgumentError("profile must be :gaussian or :exponential"))
+        return new{T}(a, s, profile)
+    end
 end
+
+SurfaceWave(amplitude::T, scale::T, profile::Symbol) where T =
+    SurfaceWave{T}(amplitude, scale, profile)
 
 """
     RandomStreamfunction(; amplitude, spectral_slope=-3, seed=0, profile=nothing)
@@ -279,7 +292,11 @@ A random balanced flow for [`set!`](@ref): a streamfunction whose horizontal
 velocity has root-mean-square `amplitude` over the domain (m/s in a
 dimensional setup). Every horizontal Fourier mode within the two-thirds
 dealiasing radius has a random phase and a variance proportional to
-`|k|^spectral_slope`, with `|k|` the mode index. The field is the same at
+`|k|^spectral_slope`, with `|k|` the mode index. This is the variance of ψ in
+each mode, not a spectrum summed over shells of wavenumbers: the kinetic
+energy spectrum goes as `|k|^(spectral_slope + 3)`, so the default −3 gives a
+flat one out to the dealiasing radius, and a `|k|⁻³` energy spectrum takes
+`spectral_slope=-6`. The field is the same at
 every level, or proportional to `profile(z)` at the level `z` when a profile
 function is given. The same `seed` gives the same field on every
 architecture, up to rounding in a GPU's math library.
@@ -345,15 +362,17 @@ The dimensions of a NetCDF variable are put in order by their names when
 they name the axes (`x`, `y`, and `z` or `depth`, or common alternatives such
 as `lon`, `lat`, and `lev`); otherwise, and for JLD2 arrays, `layout` gives
 their order (`:xyz` or `:zxy`). Extra dimensions of length one, such as a
-single time, are dropped, in JLD2 arrays too. Missing (fill) and non-finite
-values are errors.
+single time, are dropped, in JLD2 arrays too. A dimension named as a time
+(`time`, `t`) never stands in for an axis the variable lacks: such a
+variable is an error. Missing (fill) and non-finite values are errors.
 
 When the same place holds coordinate vectors in the model's units, named `x`,
 `y`, and `z` or `depth` (or `xc`, `x_c`, `xh`, and likewise for y and z; in
 any case), a field on another grid is interpolated onto the model's. Vectors
 named `lon`, `lat`, `lev`, and the like are not coordinates in the model's
 units and are not read; with a vertical coordinate alone, the field is at
-the grid's points in x and y and its levels are placed by their depths. A
+the grid's points in x and y and its levels are placed by their depths, and
+with `x` and `y` alone it is placed in x and y at the grid's own levels. A
 NetCDF vertical coordinate with a CF `positive` attribute holds
 heights in the grid's coordinates (`"up"`) or depths below the lid
 (`"down"`), and the `z` of a QGYBJplus state file holds heights. Otherwise
@@ -398,14 +417,8 @@ function RandomStreamfunction(; amplitude::Real,
 end
 
 function SurfaceWave(; amplitude::Real, scale::Real, profile::Symbol=:gaussian)
-    values = float.((amplitude, scale))
-    all(isfinite, values) || throw(ArgumentError("wave amplitude and scale must be finite"))
-    values[2] > 0 || throw(ArgumentError("wave scale must be positive (got $scale)"))
-    profile in (:gaussian, :exponential) ||
-        throw(ArgumentError("profile must be :gaussian or :exponential"))
-
-    T = promote_type(map(typeof, values)...)
-    return SurfaceWave{T}(T(amplitude), T(scale), profile)
+    a, s = promote(float(amplitude), float(scale))
+    return SurfaceWave(a, s, profile)
 end
 
 """
@@ -510,8 +523,10 @@ which `velocities=true` also adds.
 
 A run never silently replaces state files already in `path`. A simulation
 restored with [`restore!`](@ref) continues the numbering when `path` contains
-the checkpoint it loaded. Any state files after that checkpoint, or all
-state files when the checkpoint is absent, require `overwrite=true` to replace.
+the checkpoint it loaded: that file itself or, when the simulation was
+restored from a copy of it, the file of the same series at the restart time.
+Any state files after that checkpoint, or all state files when the checkpoint
+is absent, require `overwrite=true` to replace.
 """
 struct NetCDFOutput{S}
     path::String
@@ -547,10 +562,10 @@ diagnostic directory itself, and `schedule` may be time- or iteration-based.
 The files are rewritten as the run goes, at most every few seconds of wall
 time, and once more when it ends.
 
-A restored simulation appends to the series already in `path`. Any other
-existing series raises an error unless `overwrite=true`, which replaces it
-(for a restored run, only the records after the restart time, unless the
-series cannot be read).
+A restored simulation appends to a series with the checkpoint's `series_id`.
+For a matching series, `overwrite=true` replaces records after the restart
+time. A missing or different ID requires a new path or `overwrite=true` to
+replace the entire series.
 """
 struct EnergyDiagnosticsOutput{S<:AbstractSchedule}
     path::String

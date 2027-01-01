@@ -310,3 +310,28 @@ end
         @test !aliased
     end
 end
+
+@testset "Conflicting formulation keywords are rejected" begin
+    grid = RectilinearGrid(size=(4, 4, 4), extent=(1.0, 1.0, 1.0))
+    @test_throws ArgumentError QGYBJModel(; grid, formulation=:ybj_plus,
+                                          ybj_plus=false, verbose=false)
+    @test_throws ArgumentError QGYBJModel(; grid, formulation=PassiveWave(),
+                                          ybj_plus=false, verbose=false)
+    model = QGYBJModel(; grid, formulation=:ybj, ybj_plus=false, verbose=false)
+    @test model.physics.formulation isa YBJ
+    # The low-level entry point inverts with L⁺, which is wrong for YBJ fields.
+    @test_throws ArgumentError compute_ybj_vertical_velocity!(
+        model.fields, model.runtime.geometry, model.runtime.plans; formulation=YBJ())
+    @test compute_ybj_vertical_velocity!(model) === model
+    @test_throws DimensionMismatch QGYBJplus.YBJNormal._recovery_N²(ones(5), 4, Float64)
+    finalize_model!(model)
+end
+
+@testset "PassiveWave with WaveMeanFeedback warns that the waves still act" begin
+    @test_logs (:warn, r"PassiveWave\(\) with feedback=WaveMeanFeedback") finalize_model!(
+        switch_model(switch_grid(); flow=EvolvingFlow(), feedback=WaveMeanFeedback(),
+                     formulation=PassiveWave()))
+    @test_logs finalize_model!(
+        switch_model(switch_grid(); flow=EvolvingFlow(), feedback=NoFeedback(),
+                     formulation=PassiveWave()))
+end

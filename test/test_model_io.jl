@@ -457,7 +457,7 @@ end
             rm(blocked_state)
             QGYBJplus._prepare_run_output!(failing_simulation)
             mkdir(blocked_state)
-            @test_throws NCDatasets.NetCDFError run!(failing_simulation)
+            @test_throws ArgumentError run!(failing_simulation)
             @test failing_simulation.state == Failed
             @test failing_simulation.output_manager.closed
         finally
@@ -704,6 +704,20 @@ end
     # The potential energy counts the same modes, as in a linear run.
     @test energies[1].mean_flow_PE ≈ energies[2].mean_flow_PE
     @test energies[1].mean_flow_PE > 0
+end
+
+@testset "Flow KE uses the same first derivatives as velocity at Nyquist" begin
+    grid = RectilinearGrid(size=(8, 8, 4), extent=(2π, 2π, 1.0))
+    for flow in (FixedFlow(), EvolvingFlow())
+        model = QGYBJModel(; grid, flow, linear=true, verbose=false)
+        for psi in ((x,y,z) -> cos(4x), (x,y,z) -> cos(x)*cos(4y),
+                    (x,y,z) -> cos(4x)*sin(y))
+            set!(model; ψ=psi)
+            u, v = model.fields.u, model.fields.v
+            ke = (sum(abs2, u) + sum(abs2, v)) / (2length(u))
+            @test flow_kinetic_energy(model) ≈ ke atol=1e-13
+        end
+    end
 end
 
 @testset "An unreadable energy series is replaced with overwrite=true" begin

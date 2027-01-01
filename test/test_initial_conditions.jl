@@ -150,6 +150,30 @@ end
     @test maximum(abs, model.fields.B) > 0
 end
 
+@testset "Initial fields must fit the model precision before assignment" begin
+    grid = RectilinearGrid(Float32; size=(8,8,4), extent=(2π,2π,1.))
+    model = QGYBJModel(; grid, verbose=false)
+    set!(model; ψ=(x,y,z) -> sin(x), waves=SurfaceWave(amplitude=0.1, scale=0.3))
+    original = copy_fields(model.fields)
+    huge = fill(1e40, 4, 8, 8)
+    overflow = zero(huge)
+    overflow[:, 1, 1] .= (3e38, -3e38, 0, 0)
+    for inputs in ((ψ=(x,y,z) -> 1e40*sin(x),), (ζ=huge,),
+                   (ψ=zero(huge), B=FieldArray(huge; space=:spectral)),
+                   (ψ=zero(huge), B=FieldArray(overflow; space=:spectral)),
+                   (ψ=zero(huge), waves=SurfaceWave(amplitude=1e40, scale=0.1)),
+                   (B=fill(1e38, 4, 8, 8),), # finite before the unnormalized FFT
+                   (mean_flow=RandomStreamfunction(amplitude=1e40),))
+        @test_throws ArgumentError set!(model; inputs...)
+        @test all(name -> getproperty(model.fields, name) == getproperty(original, name),
+                  propertynames(original))
+    end
+    @test_throws ArgumentError set_wave_packet!(model; amplitude=1e40, kx=1, ky=1, sigma_k=1.)
+    @test model.fields.B == original.B
+    @test_throws ArgumentError SurfaceWave(0.1, -0.3, :gaussian)
+    @test_throws ArgumentError SurfaceWave(0.1, 0.3, :invalid)
+end
+
 @testset "A wave packet nearly uniform in depth is not scaled up" begin
     # The envelope is restricted to what a wave amplitude can produce and
     # then scaled back to `amplitude`. What YBJ() keeps of a packet much
@@ -196,4 +220,40 @@ end
         set!(model; B)
         @test physical_field(model.fields.B) ≈ B .- 1 rtol=1e-5
     end
+end
+
+@testset "Setting the waves alone keeps the flow's potential vorticity" begin
+    # A wave-only call rebuilt q from ψ by the default :qg rule, which added
+    # the stretching term to a flow set with pv_method=:barotropic.
+    make_model() = QGYBJModel(;
+        grid=RectilinearGrid(size=(8, 8, 4), extent=(2π, 2π, 1.0)),
+        coriolis=FPlane(f=1.0), stratification=ConstantStratification(N²=1.0),
+        feedback=WaveMeanFeedback(), verbose=false)
+    ψ(x, y, z) = sin(x) * cos(y) * cos(π * z)
+    packet = (; amplitude=1e-2, kx=1, ky=1, sigma_k=1.0)
+
+    model = make_model()
+    set!(model; ψ, pv_method=:barotropic)
+    balanced = Array(model.fields.q)
+    psi = Array(model.fields.psi)
+    set_wave_packet!(model; packet...)
+    waves_only = make_model()
+    set_wave_packet!(waves_only; packet...)
+    wave_pv = Array(waves_only.fields.q)
+    @test maximum(abs, wave_pv) > 0
+    @test Array(model.fields.q) ≈ balanced .+ wave_pv
+    @test Array(model.fields.psi) == psi
+    # A second envelope replaces the wave part rather than adding to it.
+    set_wave_packet!(model; packet...)
+    @test Array(model.fields.q) ≈ balanced .+ wave_pv
+
+    # A rule given with the waves rebuilds q from ψ by it, as before.
+    rebuilt = make_model()
+    set!(rebuilt; ψ, pv_method=:barotropic)
+    set_wave_packet!(rebuilt; packet..., pv_method=:qg)
+    stretched = make_model()
+    set!(stretched; ψ, pv_method=:qg)
+    set_wave_packet!(stretched; packet...)
+    @test Array(rebuilt.fields.q) ≈ Array(stretched.fields.q)
+    @test !(Array(rebuilt.fields.q) ≈ Array(model.fields.q))
 end

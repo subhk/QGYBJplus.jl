@@ -138,7 +138,19 @@ its first step.
 ## Boundaries
 
 Horizontal boundaries are periodic (`periodic_x` and `periodic_y`, both on by
-default; a non-periodic direction clamps particles into the domain).
+default). A particle that leaves one side of the domain re-enters at the
+other, and its stored position `x`, `y` is the wrapped one, in
+`[origin, origin + period)`. The tracker also counts each particle's
+crossings, so every particle file holds `x_unwrapped` and `y_unwrapped`
+beside `x` and `y`: the continuous trajectory, which is the one to use for
+displacements and dispersion. [`read_particle_trajectories`](@ref) returns
+both, and the files carry the domain's `x_origin`, `x_period`, `y_origin`,
+and `y_period` as attributes. The counts start at zero when particles are
+initialized.
+
+A non-periodic direction holds particles at the edge of the domain instead:
+a particle that would cross stays at the edge, with no recorded velocity
+into it, until the flow carries it back. The flow itself stays periodic.
 Particles keep their depth. Vertically, the interpolation mirrors the
 horizontal velocity at the lid and the bottom, where the rigid-lid boundary
 conditions give it zero vertical derivative, so particles near either
@@ -169,10 +181,11 @@ modes are:
 - `:snapshots`: one file per save, named by the iteration padded to 8 digits,
   so that the names sort in time order.
 
-Each record holds the particle positions and their horizontal velocities,
-`u` and `v`, at the recorded time, in the manager's precision:
-`ParticleOutputManager{Float32}("output"; ...)` halves the size of the files,
-whose times stay `Float64`. Particles held until `particle_advec_time` record
+Use `file_prefix` for a filename prefix only. Choose the parent directory
+with the manager's first argument. Each record holds positions and horizontal
+velocities in `Float64` by default. The other supported NetCDF precision,
+`ParticleOutputManager{Float32}("output"; ...)`, halves the storage per
+value. Times stay `Float64`. Particles held until `particle_advec_time` record
 zero velocities before it, and the flow's velocity from then on. A run never silently replaces existing
 particle files of the same mode and prefix: pass `overwrite=true` to the
 manager to replace them. The check comes before the run starts and removes
@@ -186,7 +199,9 @@ prefix, or pass `overwrite=true` to replace the earlier ones.
 
 Without a manager, a tracker can keep its own in-memory history of the
 positions, written with [`write_particle_trajectories`](@ref), or one file
-per initial level with [`write_particle_trajectories_by_zlevel`](@ref). It is
+per initial level with [`write_particle_trajectories_by_zlevel`](@ref). These
+writers, like the manager, refuse to replace an existing file unless given
+`overwrite=true`, and write each file whole or not at all. It is
 off by default; set `save_interval` in the particle configuration (0 for
 every step) and, if needed, `max_save_points` (1000 by default; the tracker
 warns when it is reached). The history records the positions when a run

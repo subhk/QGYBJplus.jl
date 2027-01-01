@@ -60,11 +60,17 @@ function build_runtime(grid::RectilinearGrid, physics::ModelPhysics,
     _warn_uncovered_depths(profile, grid)
     N²_face = _bounded_N2(
         Float64.(_compute_stratification_face_profile(profile, grid)))
-    N² = max.(Float64.(compute_stratification_profile(profile, grid)),
-              _N2_floor(N²_face, Float64))
+    N² = Float64.(compute_stratification_profile(profile, grid))
+    all(isfinite, N²) || throw(ArgumentError("N² must be finite at every cell centre"))
+    N² .= max.(N², _N2_floor(N²_face, Float64))
     a_ell = a_ell_from_N2(N²_face, physics.coriolis)
     coefficients = OperatorCoefficients(N², N²_face, a_ell)
-    in_precision(profile) = eltype(profile) === T ? profile : T.(profile)
+    function in_precision(values)
+        typed = eltype(values) === T ? values : T.(values)
+        all(x -> isfinite(x) && x > 0, typed) || throw(ArgumentError(
+            "stratification and f²/N² must be finite and positive in $T"))
+        return typed
+    end
     device_coefficients = (
         N²=on_architecture(architecture, in_precision(N²)),
         N²_face=on_architecture(architecture, in_precision(N²_face)),
@@ -233,11 +239,12 @@ end
 Diagnose the balanced (Lagrangian-mean) velocity from the model's
 streamfunction into `model.fields.u` and `v`, and, with `compute_w`, its
 vertical velocity `w` from the QG omega equation (with the wave-PV forcing
-when the model has `WaveMeanFeedback`); otherwise `w = 0`. Uses the model's
-own coefficients, stratification profile, and dealiasing.
+when the model has `WaveMeanFeedback`); `compute_w=false` sets `w = 0`, and
+`compute_w=nothing` leaves `w` as it is. Uses the model's own coefficients,
+stratification profile, and dealiasing.
 """
 function Operators.compute_velocities!(model::QGYBJModel;
-    compute_w::Bool=true, use_ybj_w::Bool=false)
+    compute_w::Union{Bool, Nothing}=true, use_ybj_w::Bool=false)
     Operators._reject_use_ybj_w(use_ybj_w)
     context = _operator_context(model)
     _diagnostics_changed!(model)
@@ -298,7 +305,8 @@ function Operators.compute_ybj_vertical_velocity!(model::QGYBJModel;
     compute_ybj_vertical_velocity!(context.fields, context.grid, context.plans;
         f=context.f, N2=_reference_N²(model), N2_profile=context.N2,
         N2_face_profile=context.N2_face,
-        workspace=context.workspace, skip_inversion=true, t)
+        workspace=context.workspace, skip_inversion=true, t,
+        formulation=model.physics.formulation)
     return model
 end
 

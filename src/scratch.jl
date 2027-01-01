@@ -37,7 +37,8 @@ Rules for call sites:
   input when it is no longer needed, and return buffers before calling into
   another borrowing kernel.
 
-The workspace also owns one real `(nz, nx, ny)` array, `tridiagonal`, which the
+The workspace also owns one complex `(nx, ny)` array, `plane`, for
+depth-summed quantities, and one real `(nz, nx, ny)` array, `tridiagonal`, which the
 column kernels use for the modified superdiagonal of their Thomas sweeps. Each
 solve finishes before the next kernel on the same backend starts, so a single
 array serves every solve.
@@ -53,9 +54,12 @@ end
 ScratchPool{A}() where {A} = ScratchPool{A}(Vector{A}(), 0)
 
 """Runtime-owned scratch storage on the model's architecture."""
-struct ModelWorkspace{C, R}
+struct ModelWorkspace{C, R, P}
     pool::ScratchPool{C}
     tridiagonal::R
+    # One complex horizontal plane, for a depth-summed quantity such as the
+    # solvability constraint of the normal-YBJ recovery.
+    plane::P
 end
 
 """
@@ -69,7 +73,8 @@ function ModelWorkspace(architecture::AbstractArchitecture, dims::NTuple{3, Int}
     tridiagonal = zeros_on(architecture, T, dims...)
     # A zero-size array fixes the pool's buffer type without a full allocation.
     buffer_type = typeof(similar(tridiagonal, Complex{T}, (0, 0, 0)))
-    return ModelWorkspace(ScratchPool{buffer_type}(), tridiagonal)
+    plane = similar(tridiagonal, Complex{T}, dims[2], dims[3])
+    return ModelWorkspace(ScratchPool{buffer_type}(), tridiagonal, plane)
 end
 
 _scratch_pool(workspace::ModelWorkspace) = workspace.pool
@@ -133,3 +138,20 @@ allocate a fresh one.
 end
 @inline tridiagonal_scratch(workspace, template) =
     similar(template, real(eltype(template)))
+
+"""
+A `(nx, ny)` plane with the element type of the `(nz, nx, ny)` `template`:
+the workspace's own when it fits, which the next borrower overwrites, or a
+fresh one.
+"""
+@inline function plane_scratch(workspace::ModelWorkspace, template)
+    plane = workspace.plane
+    compatible = size(plane) == (size(template, 2), size(template, 3)) &&
+                 eltype(plane) === eltype(template) &&
+                 typeof(KernelAbstractions.get_backend(plane)) ===
+                 typeof(KernelAbstractions.get_backend(template))
+    return compatible ? plane : similar(template, eltype(template),
+                                        size(template, 2), size(template, 3))
+end
+@inline plane_scratch(workspace, template) =
+    similar(template, eltype(template), size(template, 2), size(template, 3))

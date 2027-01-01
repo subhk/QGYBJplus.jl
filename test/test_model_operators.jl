@@ -431,6 +431,25 @@ remove_column_means(φ) = φ .- sum(φ; dims=1) ./ size(φ, 1)
     end
 end
 
+@testset "General Helmholtz pivots at the first or an interior row" begin
+    # At kx=1 the two-row matrix is [0 -1; 3 -4]. The three-row
+    # cases exercise a swap with a second superdiagonal, and a zero
+    # second pivot after the first elimination, respectively.
+    for T in (Float32, Float64), (a, b) in ((T[1, 1], T[-4, -4]),
+                                             (T[1, 1, 1], T[-4, -4, -4]),
+                                             (T[2, 1, 1], T[0, -7, 0]))
+        nz = length(b)
+        grid = RectilinearGrid(T; size=(8, 8, nz), extent=(2π, 2π, nz))
+        model = QGYBJModel(; grid, verbose=false)
+        expected = zeros(Complex{T}, nz, 8, 8)
+        expected[:, 2, 1] .= (1:nz) .* (1 + 2im)
+        bc = zeros(Complex{T}, 8, 8)
+        rhs = helmholtz_rhs(expected, grid, a, b, 1, bc, bc)
+        invert_helmholtz!(rhs, rhs, model; a, b)
+        @test rhs ≈ expected
+    end
+end
+
 @testset "General Helmholtz preserves long Float32 modes" begin
     L = 1_000_000
     grid = RectilinearGrid(Float32; size=(8, 8, 100), extent=(L, L, 100))
@@ -589,4 +608,40 @@ end
     finally
         finalize_model!(model)
     end
+end
+
+@testset "Operator inputs of the wrong size are rejected" begin
+    model = QGYBJModel(; grid=RectilinearGrid(size=(8, 8, 4), extent=(2π, 2π, 1.0)),
+                       verbose=false)
+    geometry = model.runtime.geometry
+    # A profile of the wrong length was replaced by a constant N² = 1.
+    @test_throws DimensionMismatch QGYBJplus.Operators._coerce_N2_profile(
+        [1.0, 2.0], 1.0, 4, geometry)
+    @test QGYBJplus.Operators._coerce_N2_profile(nothing, 3.0, 4, geometry) == fill(3.0, 4)
+    # A smaller source left stale values in the transform.
+    destination = similar(model.fields.q)
+    source = zeros(eltype(destination), 2, 8, 8)
+    @test_throws DimensionMismatch fft_forward!(destination, source, model.runtime.plans)
+    @test_throws DimensionMismatch fft_backward!(destination, source, model.runtime.plans)
+    finalize_model!(model)
+end
+
+@testset "Advection of a real field is real with the Nyquist mode kept" begin
+    # The derivative of the Nyquist mode was not zero, so a mask that keeps
+    # it gave the advection of a real field an imaginary part.
+    model = QGYBJModel(; grid=RectilinearGrid(size=(8, 8, 2), extent=(2π, 2π, 1.0)),
+                       verbose=false)
+    geometry, plans = model.runtime.geometry, model.runtime.plans
+    nx, ny, nz = model.grid.size
+    field(f) = [f(x, y) for _ in 1:nz, x in model.grid.x, y in model.grid.y]
+    u = field((x, y) -> cos(y) + 0.3sin(2x))
+    v = field((x, y) -> sin(x) - 0.2cos(3y))
+    q = fft_forward!(similar(model.fields.q),
+                     complex.(field((x, y) -> cos(4x) + sin(3x) * cos(4y))), plans)
+    advection = similar(q)
+    QGYBJplus.convol_waqg_q!(advection, u, v, q, geometry, plans; Lmask=trues(nx, ny))
+    physical = fft_backward!(similar(advection), advection, plans)
+    @test maximum(abs ∘ real, physical) > 0.1
+    @test maximum(abs ∘ imag, physical) < 1e-12
+    finalize_model!(model)
 end

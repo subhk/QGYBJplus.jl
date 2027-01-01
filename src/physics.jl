@@ -17,7 +17,8 @@ the floor of every operator that divides by it. The bound is relative so that
 it means the same in every unit system: an absolute `√eps ≈ 1.5e-8` would
 clamp realistic abyssal N² in s⁻². N² must be finite, and positive on every
 face but the last: no operator uses N² on the rigid lid, so it may be zero
-there, and is bounded without a warning.
+there, and is bounded without a warning. A single level has no other face to
+bound it by, so a zero there becomes one.
 """
 function _bounded_N2(N2_profile::AbstractVector,
                      ::Type{T}=float(eltype(N2_profile))) where T
@@ -31,6 +32,8 @@ function _bounded_N2(N2_profile::AbstractVector,
             throw(ArgumentError("N² must be positive at vertical level $k"))
     end
     bound = _N2_floor(N2_profile, T)
+    # The only face of a single level is the lid, whose N² nothing reads.
+    lid == 1 && iszero(bound) && return T[one(T)]
     bound > zero(T) || throw(ArgumentError("N² cannot vanish everywhere"))
     level = findfirst(value -> T(value) < bound, @view N2_profile[1:(lid - 1)])
     level === nothing ||
