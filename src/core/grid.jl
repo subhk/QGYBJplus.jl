@@ -109,6 +109,13 @@ architecture(geometry::RuntimeGeometry) = geometry.architecture
 vertical_spacing(geometry::RuntimeGeometry) =
     geometry.nz > 1 ? geometry.dz : one(geometry.dz)
 
+# The derivative of the Nyquist cosine vanishes at every collocation node.
+# Only first derivatives of real fields need this convention.
+@inline function _real_derivative_wavenumber(wavenumbers, i)
+    n = length(wavenumbers)
+    @inbounds return iseven(n) && i == n ÷ 2 + 1 ? zero(eltype(wavenumbers)) : wavenumbers[i]
+end
+
 function _grid_bounds(bounds, name::String)
     bounds isa Tuple && length(bounds) == 2 ||
         throw(ArgumentError("$name must be a two-element tuple"))
