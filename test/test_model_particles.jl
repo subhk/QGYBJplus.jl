@@ -697,6 +697,24 @@ end
     end
 end
 
+@testset "Particle trajectories without coordinate variables" begin
+    mktempdir() do path
+        file = joinpath(path, "trajectories.nc")
+        positions = reshape(collect(1.0:12.0), 3, 4)
+        NCDataset(file, "c") do dataset
+            dataset.dim["particle"] = 3
+            dataset.dim["time"] = 4
+            for name in ("x", "y", "z")
+                defVar(dataset, name, positions, ("particle", "time"))
+            end
+        end
+        data = read_particle_trajectories(file)
+        @test data.particle_ids == 1:3
+        @test data.time == 1:4
+        @test data.x == data.y == data.z == positions
+    end
+end
+
 @testset "Standalone particle files grow and report errors" begin
     model = particle_output_test_model()
     try
@@ -901,6 +919,26 @@ end
                     @test eltype(dataset["u"].var) === Float32
                     @test vec(Array(dataset["x"])) == Float32.(tracker.particles.x)
                     mode === :snapshots || @test eltype(dataset["time"].var) === Float64
+                end
+                original = read(file)
+                unsupported = ParticleOutputManager{Float16}(path; save_interval_iter=1,
+                    output_mode=mode, overwrite=true)
+                @test_throws ArgumentError QGYBJplus.setup_particle_output!(unsupported, tracker)
+                @test !unsupported.initialized
+                @test read(file) == original
+                if mode === :trajectory
+                    replacement = ParticleOutputManager(path; save_interval_iter=1,
+                        output_mode=mode, overwrite=true)
+                    redirect_stdout(devnull) do
+                        QGYBJplus.setup_particle_output!(replacement, tracker)
+                        QGYBJplus.save_particle_positions!(replacement, tracker, 0, 0.0)
+                        @test read(file) == original
+                        # NetCDF rejects a slash in an attribute name, after the
+                        # trajectory variables and their data have been written.
+                        @test_throws NCDatasets.NetCDFError QGYBJplus.finalize_particle_output!(
+                            replacement, tracker; metadata=Dict("invalid/name" => 1))
+                        @test read(file) == original
+                    end
                 end
             end
         end

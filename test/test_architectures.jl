@@ -159,6 +159,12 @@ end
 
             @test invert_helmholtz!(destination, rhs, model; a) === destination
             @test Array(destination) ≈ -rhs_host
+            if nz > 1
+                # At |kx| = 1 the first diagonal is zero, with a regular column.
+                scale = -1 / model.grid.dz^2
+                invert_helmholtz!(rhs, rhs, model; a, scale_kh2=scale)
+                @test Array(rhs)[:, 2, 1] ≈ -rhs_host[:, 2, 1] / scale
+            end
             @test_throws ArgumentError invert_helmholtz!(destination, rhs_host, model; a)
             @test_throws ArgumentError invert_helmholtz!(similar(rhs_host), rhs, model; a)
 

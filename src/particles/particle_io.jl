@@ -36,11 +36,6 @@ export write_particle_trajectories, read_particle_trajectories,
        should_save_particles, save_particle_positions!,
        finalize_particle_output!
 
-function _dim_length(ds, name::String)
-    dim = ds.dim[name]
-    return length(dim)
-end
-
 """Host copies of the particle IDs, positions, and horizontal velocities."""
 function _particle_snapshot(tracker::ParticleTracker)
     particles = tracker.particles
@@ -102,9 +97,10 @@ be:
 
 Each record holds the particle positions and their velocities at the
 recorded time. Times are `Float64`; positions and velocities are stored in
-the manager's precision, `T` in `ParticleOutputManager{T}` (`Float64` by
-default, whatever the particles' precision). Existing files of the same
-mode and prefix raise an error unless `overwrite=true`, which removes them. Particle positions are not part of the
+the manager's precision, `Float32` or `Float64` in `ParticleOutputManager{T}`
+(`Float64` by default, whatever the particles' precision). Existing files of the same
+mode and prefix raise an error unless `overwrite=true`. A trajectory replaces
+the previous file once the complete new trajectory is written. Particle positions are not part of the
 model restart files, so a restored simulation starts new trajectories: write
 them to another directory or prefix, or pass `overwrite=true`.
 
@@ -224,6 +220,8 @@ function setup_particle_output!(manager::ParticleOutputManager{T},
 
     manager.closed && error("cannot reuse a finalized particle output manager")
     manager.initialized && return manager
+    T in (Float32, Float64) || throw(ArgumentError(
+        "NetCDF particle output requires Float32 or Float64, got $T"))
     np_global = tracker.particles.np
 
     # Create particles directory
@@ -239,13 +237,11 @@ function setup_particle_output!(manager::ParticleOutputManager{T},
         filename = joinpath(manager.particle_dir, "$(manager.file_prefix)_stream.nc")
         create_streaming_particle_file!(manager, tracker; np_global, filename)
         manager.current_file = filename
+    elseif manager.output_mode == :trajectory
+        manager.current_file = joinpath(manager.particle_dir,
+                                        "$(manager.file_prefix)_trajectory.nc")
     else
         foreach(rm, existing)
-        if manager.output_mode == :trajectory
-            # Trajectory mode accumulates in memory, writes at end
-            manager.current_file = joinpath(manager.particle_dir,
-                                            "$(manager.file_prefix)_trajectory.nc")
-        end
     end
     # Snapshot mode creates individual files per save
 
@@ -595,7 +591,7 @@ function write_accumulated_trajectories!(manager::ParticleOutputManager{T},
 
     HAS_NCDS || error("NCDatasets not available")
 
-    NCDatasets.Dataset(filename, "c") do ds
+    _write_atomically(filename; format=:netcdf4) do ds
         # Define dimensions
         ds.dim["particle"] = np
         ds.dim["time"] = nt
@@ -857,21 +853,17 @@ function read_particle_trajectories(filename::String)
         attributes = Dict{String,Any}()
 
         NCDatasets.Dataset(filename, "r") do ds
-            # Read dimensions
-            np = _dim_length(ds, "particle")
-            ntime = _dim_length(ds, "time")
-
             # Read coordinate variables
             if haskey(ds, "particle")
                 particle_ids = Array(ds["particle"][:])
             else
-                particle_ids = collect(1:np)
+                particle_ids = collect(1:ds.dim["particle"])
             end
 
             if haskey(ds, "time")
                 time = Array(ds["time"][:])
             else
-                time = collect(1:ntime)
+                time = collect(1:ds.dim["time"])
             end
 
             # Read trajectory variables

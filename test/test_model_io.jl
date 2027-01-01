@@ -585,6 +585,54 @@ end
     end
 end
 
+@testset "Replacing checkpoints respects the location of explicit diagnostics" begin
+    grid = RectilinearGrid(size=(8, 8, 2), extent=(2π, 2π, 1))
+    function fixed_flow(amplitude)
+        model = QGYBJModel(; grid, flow=FixedFlow(), coriolis=1, stratification=1,
+                           inviscid=true, verbose=false)
+        return set!(model; ψ=(x, y, z) -> amplitude * sin(x), pv_method=:none)
+    end
+    diagnostics(path; overwrite=false) =
+        EnergyDiagnosticsOutput(; path, schedule=IterationInterval(1), overwrite)
+    function energy_series(path)
+        NCDataset(joinpath(path, "total_energy.nc"), "r") do ds
+            return ds["time"][:], ds["mean_flow_KE"][:]
+        end
+    end
+    for under_destination in (true, false)
+        mktempdir() do root
+            source = joinpath(root, "source")
+            destination = joinpath(root, "destination")
+            energy = under_destination ? joinpath(destination, "records", "energy") :
+                                         joinpath(root, "destination-energy")
+            for (path, amplitude, records) in
+                ((destination, 1, under_destination), (source, 2, !under_destination))
+                simulation = Simulation(fixed_flow(amplitude); Δt=1.0, stop_iteration=1,
+                    output=NetCDFOutput(; path), diagnostics=records ? diagnostics(energy) : false,
+                    verbose=false)
+                run!(simulation)
+            end
+            simulation = Simulation(fixed_flow(0); Δt=1.0, stop_iteration=2,
+                output=NetCDFOutput(path=destination, overwrite=true),
+                diagnostics=diagnostics(energy), verbose=false)
+            restore!(simulation, joinpath(source, "state0002.nc"))
+            if under_destination
+                stamps = state_stamps(destination)
+                @test_throws ArgumentError run!(simulation)
+                @test state_stamps(destination) == stamps
+                @test energy_series(energy)[2] ≈ [0.25, 0.25]
+                run!(simulation; diagnostics=diagnostics(energy; overwrite=true))
+            else
+                run!(simulation)
+            end
+            time, kinetic = energy_series(energy)
+            @test time == (under_destination ? [1, 2] : [0, 1, 2])
+            @test kinetic ≈ ones(length(time))
+            @test getindex.(state_stamps(destination), 2) == [1, 2]
+        end
+    end
+end
+
 @testset "Restart files must match the model's domain" begin
     model = continuation_test_model()
     mktempdir() do path
@@ -609,6 +657,116 @@ end
         finally
             finalize_simulation!(simulation)
         end
+    end
+end
+
+@testset "Restart validates grid coordinates across precisions" begin
+    x = (1e6, 1e6 + 2π)
+    y = (-π, π)
+    z = (1e6, 1e6 + 1)
+    make_model(T, x, y, z) = QGYBJModel(
+        grid=RectilinearGrid(T; size=(8, 8, 10), x, y, z),
+        flow=FixedFlow(), coriolis=1, stratification=1, verbose=false)
+    for (source_type, target_type) in ((Float32, Float64), (Float64, Float32))
+        mktempdir() do path
+            model = make_model(source_type, x, y, z)
+            set!(model; ψ=(x, y, z) -> sin(y))
+            run!(Simulation(model; Δt=1.0, stop_iteration=1,
+                            output=NetCDFOutput(; path), verbose=false))
+            file = joinpath(path, "state0002.nc")
+            matched = make_model(target_type, x, y, z)
+            restore!(matched, file)
+            @test matched.fields.psi ≈ model.fields.psi
+            for bounds in ((x .+ 0.5, y, z), (x, y .+ 1e-6, z), (x, y, z .+ 0.5))
+                shifted = Simulation(make_model(target_type, bounds...); Δt=1.0,
+                    stop_iteration=2, output=NetCDFOutput(; path), verbose=false)
+                @test_throws ArgumentError restore!(shifted, file)
+                @test shifted.clock.iteration == shifted.clock.time == 0
+                @test shifted.restart_file === nothing
+                @test all(iszero, shifted.model.fields.psi)
+            end
+            # A file with the same bounds can still have an incorrect interior face.
+            NCDataset(file, "a") do ds
+                ds["z_face"][3] += 0.5
+            end
+            @test_throws ArgumentError restore!(matched, file)
+
+            # Some early checkpoints have no coordinate variables or extent attributes.
+            legacy = joinpath(path, "legacy.nc")
+            NCDataset(file) do source
+                NCDataset(legacy, "c") do dest
+                    dims = ("x", "y", "z")
+                    for (dim, n) in zip(dims, model.grid.size)
+                        dest.dim[dim] = n
+                    end
+                    for field in ("q", "B", "psi"), part in ("real", "imag")
+                        name = "$(field)_hat_$(part)"
+                        defVar(dest, name, Array(source[name]), dims)
+                    end
+                end
+            end
+            @test restore!(matched, legacy) === matched
+            @test matched.fields.psi ≈ model.fields.psi
+        end
+    end
+end
+
+@testset "Every restart Fourier component must fit the grid" begin
+    grid = RectilinearGrid(size=(4, 4, 2), extent=(2π, 2π, 2))
+    model = QGYBJModel(; grid, flow=FixedFlow(), verbose=false)
+    simulation = Simulation(model; stop_iteration=2, output=false, verbose=false)
+    names = [field * "_hat_" * part for field in ("q", "B", "psi")
+             for part in ("real", "imag")]
+    cases = [(name, ("x", "one", "z")) for name in names]
+    push!(cases, ("B_hat_real", ("y", "x", "z")))
+    mktempdir() do directory
+        path = joinpath(directory, "restart.nc")
+        for (bad, dims) in cases
+            NCDataset(path, "c") do ds
+                for (dim, n) in (("x", 4), ("y", 4), ("z", 2), ("one", 1))
+                    defDim(ds, dim, n)
+                end
+                for name in names
+                    variable = defVar(ds, name, Float64, name == bad ? dims : ("x", "y", "z"))
+                    variable[:, :, :] = ones(size(variable))
+                end
+                ds.attrib["iteration"] = 5
+            end
+            @test_throws DimensionMismatch restore!(simulation, path)
+            @test simulation.clock.iteration == 0
+            @test all(iszero, model.fields.q) && all(iszero, model.fields.B) &&
+                  all(iszero, model.fields.psi)
+        end
+    end
+    finalize_model!(model)
+end
+
+@testset "Original YBJ kinetic energy agrees with the saved wave velocity" begin
+    for T in (Float32, Float64)
+        grid = RectilinearGrid(T; size=(8, 8, 2), extent=(2π, 2π, 2e-4))
+        model = QGYBJModel(; grid, flow=FixedFlow(), formulation=YBJ(), coriolis=1,
+                           stratification=1, inviscid=true, verbose=false)
+        s(z) = z < -1e-4 ? 1 : -1
+        wave = Complex{T}[s(z)*(1+cos(x)) for z in grid.z, x in grid.x, y in grid.y]
+        set!(model; ψ=(x,y,z) -> s(z)*cos(x), B=wave)
+        # The depth-independent part of A hides its first-mode vertical
+        # difference in Float32. The flux and the wave velocity remain resolved.
+        @test model.fields.C[1,2,1] ≈ grid.dz * model.fields.B[1,2,1]
+        @test wave_energy(model).kinetic ≈ 0.75 rtol=5eps(T)
+        mktempdir() do path
+            simulation = Simulation(model; Δt=1e-10, stop_iteration=1, verbose=false,
+                output=NetCDFOutput(; path), diagnostics=IterationInterval(1))
+            run!(simulation)
+            reference = NCDataset(joinpath(path, "state0001.nc")) do ds
+                velocity = complex.(ds["LA_real"][:, :, :], ds["LA_imag"][:, :, :])
+                sum(abs2, velocity) / (2length(velocity))
+            end
+            NCDataset(joinpath(path, "diagnostic", "total_energy.nc")) do ds
+                @test ds["wave_KE"][1] ≈ reference rtol=5eps(T)
+            end
+            finalize_simulation!(simulation)
+        end
+        finalize_model!(model)
     end
 end
 
@@ -704,6 +862,42 @@ end
     # The potential energy counts the same modes, as in a linear run.
     @test energies[1].mean_flow_PE ≈ energies[2].mean_flow_PE
     @test energies[1].mean_flow_PE > 0
+end
+
+@testset "Nyquist flow energy matches the real geostrophic velocities" begin
+    for (nx, ny) in ((8, 8), (8, 7), (7, 8))
+        grid = RectilinearGrid(size=(nx, ny, 2), extent=(2π, 2π, 1))
+        model = QGYBJModel(; grid, flow=FixedFlow(), verbose=false)
+        kx, ky = nx ÷ 2, ny ÷ 2
+        try
+            for amplitude in (1, 1 + 0.5im)
+                set!(model; ψ=(x, y, z) -> amplitude * cos(kx*x) * cos(ky*y),
+                     pv_method=:none)
+                u, v = model.fields.u, model.fields.v
+                expected = (sum(abs2, u) + sum(abs2, v)) / (2length(u))
+                @test flow_kinetic_energy(model) ≈ expected atol=1e-26 rtol=1e-12
+            end
+        finally
+            finalize_model!(model)
+        end
+    end
+end
+
+@testset "Flow potential energy uses the physical streamfunction" begin
+    grid = RectilinearGrid(size=(8, 7, 4), extent=(2π, 2π, 4))
+    model = QGYBJModel(; grid, flow=FixedFlow(), coriolis=1, stratification=1, verbose=false)
+    try
+        for real_part in (0, 1)
+            ψ = [z * (real_part*sin(x) + im*(1+cos(y)))
+                 for z in grid.z, x in grid.x, y in grid.y]
+            set!(model; ψ, pv_method=:none)
+            gradient = diff(real.(ψ); dims=1) ./ grid.dz
+            expected = sum(abs2, gradient) / (2length(ψ))
+            @test QGYBJplus._model_energies(model).mean_flow_PE ≈ expected rtol=5eps() atol=1e-28
+        end
+    finally
+        finalize_model!(model)
+    end
 end
 
 @testset "An unreadable energy series is replaced with overwrite=true" begin

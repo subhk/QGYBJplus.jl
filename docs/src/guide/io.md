@@ -150,20 +150,24 @@ the original time axis; `TimeInterval` schedules keep the original output
 times, the multiples of their interval. Continuing into the same directory
 appends `state0012.nc` onward without writing the restart state again.
 Restarting from an earlier file of a longer run needs `overwrite=true`, which
-replaces the later files. `restore!(model, path)` restores the fields only.
+replaces the later files. When replacing a state series from another run,
+energy diagnostics in the state directory or its subdirectories start at
+the restart time. This also applies to an explicit `EnergyDiagnosticsOutput`
+and requires its overwrite setting to allow replacement.
+`restore!(model, path)` restores the fields only.
 A `FixedFlow` model takes its prescribed streamfunction from the file (state
 files of such models store it as `psi_hat_real` and `psi_hat_imag`, and older
 files' `psi` serves too); an evolving flow is inverted from q.
 
-The restart dimensions, domain extent, wave formulation, and generalized-PV
-convention must match the receiving model; a different `f0` or `N²` profile
-is allowed but warns, since it changes the flow inverted from q. Older
-snapshots without the metadata remain readable. Diagnostic arrays are
-reconstructed after the prognostic fields are copied onto the model's
-architecture. Particle positions are not stored in state files, so particles
-start new trajectories after a restart, and particle files are not continued:
-give the restarted simulation's `ParticleOutputManager` another directory or
-prefix, or `overwrite=true` to replace the earlier files.
+The restart dimensions, domain extent, grid coordinates, wave formulation,
+and generalized-PV convention must match the receiving model. A different
+`f0` or `N²` profile produces a warning because it changes the flow inverted
+from q. Older snapshots are checked against the metadata they contain.
+Diagnostic arrays are reconstructed after the prognostic fields are copied
+onto the model's architecture. State files omit particle positions, so
+particles start new trajectories after a restart. Give the restarted
+simulation's `ParticleOutputManager` another directory or prefix, or use
+`overwrite=true` to replace the earlier files.
 
 ## Failure behavior
 

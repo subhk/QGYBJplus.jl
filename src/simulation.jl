@@ -335,13 +335,12 @@ function set_mean_flow!(owner::Union{QGYBJModel, Simulation};
 
     _assert_mutable(owner)
     model = _model(owner)
-    _state_changed!(model)
     _check_pv_method(model, pv_method; sets_flow=true)
     grid = model.runtime.geometry
     geometry = model.grid
     fields = model.fields
 
-    if method in (:function, :analytical)
+    spectrum = if method in (:function, :analytical)
         psi_func === nothing &&
             throw(ArgumentError("psi_func must be provided when method=:function"))
         verbose && println("Setting mean flow from analytical ψ(x, y, z)")
@@ -349,20 +348,22 @@ function set_mean_flow!(owner::Union{QGYBJModel, Simulation};
         # User functions are evaluated on the host and checked like an array
         # before ψ changes, then copied to the model's architecture and
         # transformed there.
-        _assign_values!(fields.psi, model, _function_values(model, psi_func))
+        _function_spectrum(model, psi_func)
     elseif method === :random
         verbose &&
             println("Setting random mean flow: rms velocity=$amplitude, slope=$spectral_slope")
         weights = profile === nothing ? nothing : [profile(z) for z in geometry.z]
-        init_random_psi!(fields.psi, grid, amplitude;
-                         slope=spectral_slope, seed, seed_offset=0,
-                         profile=weights)
+        generated = similar(fields.psi)
+        init_random_psi!(generated, grid, amplitude;
+                         slope=spectral_slope, seed, seed_offset=0, profile=weights)
+        _checked_initial_spectrum(generated)
     else
         throw(ArgumentError("method must be :function or :random"))
     end
 
-    _rebuild_total_q_from_psi!(fields, model, pv_method)
-    compute_velocities!(model; compute_w=false)
+    _state_changed!(model)
+    copyto!(fields.psi, spectrum)
+    _refresh_flow_diagnostics!(model, pv_method)
     return owner
 end
 
@@ -383,25 +384,28 @@ function set_surface_waves!(owner::Union{QGYBJModel, Simulation};
     pv_method::Symbol=:qg,
     verbose::Bool=true)
 
+    _assert_mutable(owner)
+    model = _model(owner)
+    _check_pv_method(model, pv_method; sets_flow=false)
+    spectrum = _surface_wave_spectrum(model, amplitude, surface_depth, profile, verbose)
+    _state_changed!(model)
+    copyto!(model.fields.B, spectrum)
+    _refresh_wave_diagnostics!(model; rebuild_total_q=true, pv_method, project=true)
+    return owner
+end
+
+function _surface_wave_spectrum(model, amplitude, surface_depth, profile, verbose)
     isfinite(amplitude) || throw(ArgumentError("amplitude must be finite"))
     surface_depth > 0 ||
         throw(ArgumentError("surface_depth must be positive (got $surface_depth)"))
     profile in (:gaussian, :exponential) ||
         throw(ArgumentError("profile must be :gaussian or :exponential"))
-
-    _assert_mutable(owner)
-    model = _model(owner)
-    _state_changed!(model)
-    _check_pv_method(model, pv_method; sets_flow=false)
-    runtime = model.runtime
-    geometry = model.grid
-    fields = model.fields
-    plans = runtime.plans
     verbose &&
         println("Setting surface waves: amplitude=$amplitude, scale=$surface_depth")
 
+    geometry = model.grid
     nx, ny, nz = geometry.size
-    B_host = Array{eltype(fields.B)}(undef, nz, nx, ny)
+    B_host = Array{eltype(model.fields.B)}(undef, nz, nx, ny)
     T = real(eltype(B_host))
     dz = geometry.dz
     # Depth below the lid, which need not be at z = 0.
@@ -412,11 +416,7 @@ function set_surface_waves!(owner::Union{QGYBJModel, Simulation};
             exp(-(depth^2) / surface_depth^2) : exp(-depth / surface_depth)
         B_host[k, :, :] .= complex(T(amplitude) * vertical_profile)
     end
-    copyto!(fields.B, B_host)
-    fft_forward!(fields.B, fields.B, plans)
-    _refresh_wave_diagnostics!(model;
-        rebuild_total_q=true, pv_method, project=true)
-    return owner
+    return _initial_spectrum(model, B_host, :physical)
 end
 
 """
@@ -486,33 +486,29 @@ function _field_values_zxy(model::QGYBJModel,
         "initial field has size $(size(zxy)); expected $expected in z-x-y " *
         "layout. A physical field on another grid is interpolated when the " *
         "coordinates x, y, and z of its points are given."))
-    return ComplexF64.(zxy)
+    return zxy
 end
 
 """
-The values of an initial field on the model's grid (z-x-y layout) and their
-space (`:physical` or `:spectral`), read and checked without changing the
-model.
+Prepare an initial field on the model's grid and check its Fourier coefficients
+in the destination precision before changing the model.
 """
-function _initial_values(model::QGYBJModel,
-    source::Union{AbstractArray, FieldArray, FieldFile})
+function _initial_spectrum(model::QGYBJModel,
+    source::Union{AbstractArray, FieldArray, FieldFile}; vorticity=false)
 
     initializer = _field_initializer(source)
-    return (values=_field_values_zxy(model, initializer), space=initializer.space)
+    values = _field_values_zxy(model, initializer)
+    vorticity && _warn_horizontal_mean(ComplexF64.(values), initializer.space)
+    return _initial_spectrum(model, values, initializer.space)
 end
 
-"""
-The values of a function `source(x, y, z)` at the model's grid points, read
-and checked as for an array of them.
-"""
-_initial_values(model::QGYBJModel, source::Function) =
-    _function_values(model, source)
+_initial_spectrum(model::QGYBJModel, source::Function; vorticity=false) =
+    _function_spectrum(model, source; vorticity)
 
 """
-The values of any callable `source(x, y, z)`, a function or an object such as
-an interpolant, at the model's grid points (see `_initial_values`).
+Sample a callable, including an interpolant, as an initial field.
 """
-function _function_values(model::QGYBJModel, source)
+function _function_spectrum(model::QGYBJModel, source; vorticity=false)
     applicable(source, model.grid.x[1], model.grid.y[1], model.grid.z[1]) ||
         throw(ArgumentError(
             "the initial condition must be callable as f(x, y, z); got " *
@@ -523,15 +519,20 @@ function _function_values(model::QGYBJModel, source)
               for k in 1:nz, i in 1:nx, j in 1:ny]
     all(isfinite, values) || throw(ArgumentError(
         "the initial-condition function returned non-finite values (NaN or Inf)"))
-    return _initial_values(model, FieldArray(values))
+    return _initial_spectrum(model, FieldArray(values); vorticity)
 end
 
-"""Store initial `values` (from `_initial_values`) as the spectral `destination`."""
-function _assign_values!(destination, model::QGYBJModel, initial)
-    copy_from_host!(destination, initial.values)
-    initial.space === :physical &&
-        fft_forward!(destination, destination, model.runtime.plans)
-    return destination
+function _initial_spectrum(model, values, space)
+    spectrum = similar(model.fields.psi)
+    copy_from_host!(spectrum, values)
+    space === :physical && fft_forward!(spectrum, spectrum, model.runtime.plans)
+    return _checked_initial_spectrum(spectrum)
+end
+
+function _checked_initial_spectrum(spectrum)
+    all(isfinite, spectrum) || throw(ArgumentError(
+        "initial Fourier coefficients must be finite in the model's precision ($(eltype(spectrum)))"))
+    return spectrum
 end
 
 function _rebuild_total_q_from_psi!(fields::ModelFields,
@@ -566,6 +567,7 @@ end
 function _refresh_flow_diagnostics!(model::QGYBJModel, pv_method::Symbol)
     _rebuild_total_q_from_psi!(model.fields, model, pv_method)
     compute_velocities!(model; compute_w=false)
+    model.physics.formulation isa YBJ && _refresh_wave_diagnostics!(model)
     return model
 end
 
@@ -590,7 +592,7 @@ function _refresh_wave_diagnostics!(fields::ModelFields,
     fields === model.fields &&
         (project || rebuild_total_q ? _state_changed!(model) :
                                       _diagnostics_changed!(model))
-    project && _project_initial_envelope!(fields, context.grid, options,
+    project && _project_initial_envelope!(fields.B, context.grid, options,
                                           context.mask, context.workspace)
     if rebuild_total_q && _wave_feedback_enabled(options)
         _rebuild_total_q_from_psi!(fields, model, pv_method)
@@ -617,19 +619,18 @@ function _refresh_wave_diagnostics!(fields::ModelFields,
 end
 
 """
-Restrict `fields.B` to what a wave amplitude can produce (see
+Restrict `B` to what a wave amplitude can produce (see
 `_project_wave_envelope!`), warning if nothing is left: a depth-uniform
 envelope carries no wave velocity in either YBJ formulation. Subtract the
 mean relative to a level of the column so that a resolved depth variation
 survives even when the part being removed is much larger. Returns whether
 the envelope was removed.
 """
-function _project_initial_envelope!(fields::ModelFields, grid, options, mask,
-                                    workspace)
-    before = maximum(abs, fields.B)
-    _project_wave_envelope!(fields.B, grid, options, mask, workspace;
+function _project_initial_envelope!(B, grid, options, mask, workspace)
+    before = maximum(abs, B)
+    _project_wave_envelope!(B, grid, options, mask, workspace;
                             reference_centered=true)
-    removed = before > 0 && iszero(maximum(abs, fields.B))
+    removed = before > 0 && iszero(maximum(abs, B))
     if removed
         @warn "The wave envelope is uniform in depth and was removed: B = L⁺A " *
               "(or LA) has zero depth mean in the horizontally uniform column " *
@@ -674,7 +675,6 @@ function set!(owner::Union{QGYBJModel, Simulation};
 
     _assert_mutable(owner)
     model = _model(owner)
-    _state_changed!(model)
     flow = _first_notnothing(mean_flow, ψ, psi)
     vorticity = _first_notnothing(ζ, zeta)
     wave = _first_notnothing(waves, B)
@@ -697,33 +697,37 @@ function set!(owner::Union{QGYBJModel, Simulation};
         throw(ArgumentError("particles must be a ParticleConfig or ParticleConfig3D"))
 
     # Read the fields and place the particles before anything is assigned.
-    vorticity_values = vorticity === nothing ? nothing :
-                       _vorticity_values(model, vorticity)
-    flow_values = flow isa Union{AbstractArray, FieldArray, FieldFile} ?
-                  _initial_values(model, flow) : nothing
-    wave_values = wave isa Union{AbstractArray, FieldArray, FieldFile} ?
-                  _initial_values(model, wave) : nothing
+    vorticity_spectrum = vorticity === nothing ? nothing :
+                         _initial_spectrum(model, vorticity; vorticity=true)
+    flow_spectrum = flow isa Union{AbstractArray, FieldArray, FieldFile} ?
+                    _initial_spectrum(model, flow) : nothing
+    wave_spectrum = if wave isa SurfaceWave
+        _surface_wave_spectrum(model, wave.amplitude, wave.scale, wave.profile, verbose)
+    elseif wave !== nothing
+        _initial_spectrum(model, wave)
+    end
     tracker = particles === nothing ? nothing :
               _new_particle_tracker(model, particles)
 
-    vorticity_values === nothing ||
-        _set_vorticity!(model, vorticity_values, pv_method)
-    if flow isa Function
+    if vorticity_spectrum !== nothing
+        _state_changed!(model)
+        copyto!(model.fields.psi, vorticity_spectrum)
+        compute_psi_from_vorticity!(model.fields.psi, model.runtime.geometry)
+        _refresh_flow_diagnostics!(model, pv_method)
+    elseif flow isa Function
         set_mean_flow!(owner; psi_func=flow, pv_method, verbose)
     elseif flow isa RandomStreamfunction
         set_mean_flow!(owner; method=:random, pv_method,
             amplitude=flow.amplitude, spectral_slope=flow.spectral_slope,
             seed=flow.seed, profile=flow.profile, verbose)
-    elseif flow_values !== nothing
-        _assign_values!(model.fields.psi, model, flow_values)
+    elseif flow_spectrum !== nothing
+        _state_changed!(model)
+        copyto!(model.fields.psi, flow_spectrum)
         _refresh_flow_diagnostics!(model, pv_method)
     end
-    if wave isa SurfaceWave
-        set_surface_waves!(owner; amplitude=wave.amplitude,
-                           surface_depth=wave.scale,
-                           profile=wave.profile, pv_method, verbose)
-    elseif wave_values !== nothing
-        _assign_values!(model.fields.B, model, wave_values)
+    if wave_spectrum !== nothing
+        _state_changed!(model)
+        copyto!(model.fields.B, wave_spectrum)
         _refresh_wave_diagnostics!(model;
             rebuild_total_q=true, pv_method, project=true)
     end
@@ -733,29 +737,6 @@ function set!(owner::Union{QGYBJModel, Simulation};
             _align_particle_time!(tracker, owner.clock.time, _time_step(owner))
     end
     return owner
-end
-
-"""
-The relative vorticity `source` on the model's grid, as `_initial_values`
-gives it, warning when its horizontal mean will be dropped.
-"""
-function _vorticity_values(model::QGYBJModel, source)
-    initial = _initial_values(model, source)
-    _warn_horizontal_mean(initial.values, initial.space)
-    return initial
-end
-
-"""
-Set ψ from the relative vorticity `initial` (from `_vorticity_values`) by
-inverting `∇ₕ²ψ = ζ` level by level, then rebuild q and the velocities as for
-a streamfunction.
-"""
-function _set_vorticity!(model::QGYBJModel, initial, pv_method::Symbol)
-    psi = model.fields.psi
-    _assign_values!(psi, model, initial)
-    compute_psi_from_vorticity!(psi, model.runtime.geometry)
-    _refresh_flow_diagnostics!(model, pv_method)
-    return model
 end
 
 """
@@ -818,7 +799,6 @@ function set_wave_packet!(owner::Union{QGYBJModel, Simulation};
 
     _assert_mutable(owner)
     model = _model(owner)
-    _state_changed!(model)
     _check_pv_method(model, pv_method; sets_flow=false)
     runtime = model.runtime
     grid = runtime.geometry
@@ -827,8 +807,7 @@ function set_wave_packet!(owner::Union{QGYBJModel, Simulation};
 
     packet = create_wave_packet(grid, kx, ky, sigma_k, amplitude;
                                 center, z_center=z_c, z_width=z_w)
-    B = model.fields.B
-    copy_from_host!(B, packet)
+    B = _initial_spectrum(model, packet, :spectral)
     # The restriction lowers the packet's peak, so B is scaled back to
     # `amplitude` before the diagnostics are rebuilt from it. That holds for
     # a packet the restriction mostly keeps. What it leaves of a packet that
@@ -843,7 +822,7 @@ function set_wave_packet!(owner::Union{QGYBJModel, Simulation};
         maximum(abs, fft_backward!(physical, B, runtime))
     end
     before = physical_peak()
-    removed = _project_initial_envelope!(model.fields, context.grid, options,
+    removed = _project_initial_envelope!(B, context.grid, options,
                                          context.mask, context.workspace)
     peak = removed ? zero(before) : physical_peak()
     if peak >= _PACKET_RESCALE_LIMIT * before && peak > 0
@@ -857,6 +836,9 @@ function set_wave_packet!(owner::Union{QGYBJModel, Simulation};
               "max |B| = $peak, which was not scaled back to $(abs(amplitude)). " *
               "Give the packet more vertical structure (a smaller z_width)."
     end
+    _checked_initial_spectrum(B)
+    _state_changed!(model)
+    copyto!(model.fields.B, B)
     _refresh_wave_diagnostics!(model; rebuild_total_q=true, pv_method)
     return owner
 end
@@ -917,12 +899,7 @@ created are dropped and the error is rethrown.
 """
 function _prepare_run_output!(simulation::Simulation)
     state_plan = _check_simulation_output(simulation)
-    # Schedule-only diagnostics live under the state output path and share
-    # its history. Replacing an unrelated state series starts them over too.
-    replacing_history = state_plan !== nothing && state_plan.checkpoint === nothing &&
-                        !isempty(state_plan.stale)
-    resume_diagnostics = !(replacing_history &&
-                           simulation.run_options.diagnostics isa AbstractSchedule)
+    resume_diagnostics = _resume_energy_history(simulation, state_plan)
     _check_simulation_diagnostics(simulation; resume=resume_diagnostics)
     _check_particle_output(simulation)
     _create_output_directories(simulation)

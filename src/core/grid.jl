@@ -107,7 +107,7 @@ architecture(geometry::RuntimeGeometry) = geometry.architecture
 
 """Uniform vertical spacing used by the vertical stencils (1 for one level)."""
 vertical_spacing(geometry::RuntimeGeometry) =
-    geometry.nz > 1 ? geometry.z[2] - geometry.z[1] : one(geometry.dz)
+    geometry.nz > 1 ? geometry.dz : one(geometry.dz)
 
 function _grid_bounds(bounds, name::String)
     bounds isa Tuple && length(bounds) == 2 ||

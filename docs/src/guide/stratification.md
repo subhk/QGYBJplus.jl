@@ -91,7 +91,9 @@ errors, warnings = validate_stratification(values)
 isempty(errors) || error(join(errors, "\n"))
 ```
 
-Model construction requires finite, positive values. `validate_stratification`
+Model construction requires finite, positive N² at cell centers and interior
+faces. N² may vanish at the rigid lid. With one vertical layer, the model uses
+the center sample to set the relative floor for a neutral lid. `validate_stratification`
 returns as errors an empty profile, non-finite values, and N² ≤ 0; it warns
 about N² above 100 or below 1e-6, which in s⁻² usually signal a units
 mistake (abyssal N² can be below 1e-6, so judge that warning against your

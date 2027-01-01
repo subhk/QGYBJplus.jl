@@ -21,6 +21,17 @@ packet_waves(model) = set_wave_packet!(model; amplitude=0.1, kx=2, ky=1, sigma_k
     @test_throws ArgumentError fft_forward!(mismatched, mismatched, plans)
     @test_throws ArgumentError fft_backward!(mismatched, mismatched, plans)
 
+    source = ones(Float32, plans.size)
+    destination = zeros(ComplexF32, plans.size)
+    for (transform!, transform) in ((fft_forward!, fft), (fft_backward!, ifft))
+        for shape in ((1, 16, 16), (16, 4, 16))
+            fill!(destination, 3)
+            @test_throws DimensionMismatch transform!(destination, ones(Float32, shape), plans)
+            @test all(==(3), destination)
+        end
+        @test transform!(destination, source, plans) ≈ transform(source, (2, 3))
+    end
+
     # Without plans, the low-level velocity was off by 127 on a Float32 grid.
     fields = allocate_fields(grid)
     psi = zeros(ComplexF32, 4, 16, 16)
@@ -52,6 +63,36 @@ end
     fill!(plus.fields.A, 0)
     invert_B_to_A!(plus)
     @test plus.fields.A ≈ A
+end
+
+@testset "Changing only the flow refreshes the original YBJ amplitude" begin
+    grid = RectilinearGrid(size=(8, 8, 4), extent=(2π, 2π, 4))
+    wave = ComplexF64[(z + 2) * cos(x) for z in grid.z, x in grid.x, y in grid.y]
+    for flow in (FixedFlow(), EvolvingFlow())
+        model = QGYBJModel(; grid, flow, formulation=YBJ(), coriolis=1,
+                           stratification=1, inviscid=true, verbose=false)
+        try
+            set!(model; B=wave)
+            envelope = copy(model.fields.B)
+            for (n, setter) in enumerate((:function, :array, :vorticity))
+                ψ(x, y, z) = n * (z + 2) * sin(y)
+                if setter === :function
+                    set_mean_flow!(model; psi_func=ψ, verbose=false)
+                elseif setter === :array
+                    set!(model; ψ=[ψ(x, y, z) for z in grid.z, x in grid.x, y in grid.y])
+                else
+                    set!(model; ζ=(x, y, z) -> -ψ(x, y, z))
+                end
+                A, C = copy(model.fields.A), copy(model.fields.C)
+                invert_B_to_A!(model)
+                @test A ≈ model.fields.A
+                @test C ≈ model.fields.C
+                @test model.fields.B == envelope
+            end
+        finally
+            finalize_model!(model)
+        end
+    end
 end
 
 @testset "Wave inversions change only the wave fields" begin

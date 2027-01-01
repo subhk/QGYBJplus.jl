@@ -239,12 +239,11 @@ end
         @test isfile(joinpath(collision, "keep.txt"))
         mv(collision, joinpath(path, "kept"))
 
-        # NetCDF does not support this precision. Failure while defining the
-        # streaming variables must also leave the existing output in place.
+        # Reject variable-sized numbers before opening a NetCDF file.
         unsupported = ParticleOutputManager{BigFloat}(
             path; save_interval_iter=1, output_mode=:streaming)
         broken = make_simulation(unsupported)
-        @test_throws Exception run!(broken)
+        @test_throws ArgumentError run!(broken)
         @test broken.state === Ready
         @test !unsupported.initialized
         @test read(later) == original

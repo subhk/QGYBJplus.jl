@@ -58,17 +58,31 @@ function build_runtime(grid::RectilinearGrid, physics::ModelPhysics,
     # same bounded N² (see `_bounded_N2`), the centres taking the faces' floor.
     profile = _runtime_profile(physics.stratification)
     _warn_uncovered_depths(profile, grid)
-    N²_face = _bounded_N2(
-        Float64.(_compute_stratification_face_profile(profile, grid)))
-    N² = max.(Float64.(compute_stratification_profile(profile, grid)),
-              _N2_floor(N²_face, Float64))
+    N² = Float64.(compute_stratification_profile(profile, grid))
+    for (k, value) in enumerate(N²)
+        isfinite(value) && value > 0 || throw(ArgumentError(
+            "N² must be finite and positive at cell center $k (got $value)"))
+    end
+    faces = Float64.(_compute_stratification_face_profile(profile, grid))
+    if nz == 1 && iszero(only(faces))
+        # The neutral lid is the only sampled face. The interior sample
+        # supplies the scale for the same relative floor used on deeper grids.
+        faces[1] = _N2_floor(N², Float64)
+    end
+    N²_face = _bounded_N2(faces)
+    N² .= max.(N², _N2_floor(N²_face, Float64))
     a_ell = a_ell_from_N2(N²_face, physics.coriolis)
     coefficients = OperatorCoefficients(N², N²_face, a_ell)
-    in_precision(profile) = eltype(profile) === T ? profile : T.(profile)
+    function device_profile(values)
+        typed = eltype(values) === T ? values : T.(values)
+        all(v -> isfinite(v) && v > 0, typed) || throw(ArgumentError(
+            "N² and f²/N² must remain finite and positive in the grid precision ($T)"))
+        return on_architecture(architecture, typed)
+    end
     device_coefficients = (
-        N²=on_architecture(architecture, in_precision(N²)),
-        N²_face=on_architecture(architecture, in_precision(N²_face)),
-        a_ell=on_architecture(architecture, in_precision(a_ell)),
+        N²=device_profile(N²),
+        N²_face=device_profile(N²_face),
+        a_ell=device_profile(a_ell),
     )
     mask = on_architecture(architecture, dealias_mask(grid))
 
