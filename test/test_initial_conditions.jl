@@ -150,6 +150,30 @@ end
     @test maximum(abs, model.fields.B) > 0
 end
 
+@testset "Initial fields must fit the model precision before assignment" begin
+    grid = RectilinearGrid(Float32; size=(8,8,4), extent=(2π,2π,1.))
+    model = QGYBJModel(; grid, verbose=false)
+    set!(model; ψ=(x,y,z) -> sin(x), waves=SurfaceWave(amplitude=0.1, scale=0.3))
+    original = copy_fields(model.fields)
+    huge = fill(1e40, 4, 8, 8)
+    overflow = zero(huge)
+    overflow[:, 1, 1] .= (3e38, -3e38, 0, 0)
+    for inputs in ((ψ=(x,y,z) -> 1e40*sin(x),), (ζ=huge,),
+                   (ψ=zero(huge), B=FieldArray(huge; space=:spectral)),
+                   (ψ=zero(huge), B=FieldArray(overflow; space=:spectral)),
+                   (ψ=zero(huge), waves=SurfaceWave(amplitude=1e40, scale=0.1)),
+                   (B=fill(1e38, 4, 8, 8),), # finite before the unnormalized FFT
+                   (mean_flow=RandomStreamfunction(amplitude=1e40),))
+        @test_throws ArgumentError set!(model; inputs...)
+        @test all(name -> getproperty(model.fields, name) == getproperty(original, name),
+                  propertynames(original))
+    end
+    @test_throws ArgumentError set_wave_packet!(model; amplitude=1e40, kx=1, ky=1, sigma_k=1.)
+    @test model.fields.B == original.B
+    @test_throws ArgumentError SurfaceWave(0.1, -0.3, :gaussian)
+    @test_throws ArgumentError SurfaceWave(0.1, 0.3, :invalid)
+end
+
 @testset "Initial fields must fit the model's Fourier precision" begin
     grid = RectilinearGrid(Float32; size=(4, 4, 2), extent=(2π, 2π, 2))
     model = QGYBJModel(; grid, flow=FixedFlow(), coriolis=1, stratification=1,

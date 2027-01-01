@@ -262,15 +262,18 @@ end
         @test isfile(joinpath(collision, "keep.txt"))
         mv(collision, joinpath(path, "kept"))
 
-        # Reject variable-sized numbers before opening a NetCDF file.
-        unsupported = ParticleOutputManager{BigFloat}(
-            path; save_interval_iter=1, output_mode=:streaming)
-        broken = make_simulation(unsupported)
-        @test_throws ArgumentError run!(broken)
-        @test broken.state === Ready
-        @test !unsupported.initialized
-        @test read(later) == original
-        @test isempty(readdir(joinpath(path, "particles")))
+        # Unsupported file types must fail before any output is replaced,
+        # even in trajectory mode, which writes only after the last step.
+        for mode in (:streaming, :trajectory, :snapshots), T in (BigFloat, Float16)
+            unsupported = ParticleOutputManager{T}(
+                path; save_interval_iter=1, output_mode=mode, overwrite=true)
+            broken = make_simulation(unsupported)
+            @test_throws ArgumentError run!(broken)
+            @test broken.state === Ready
+            @test !unsupported.initialized
+            @test read(later) == original
+            @test isempty(readdir(joinpath(path, "particles")))
+        end
 
         run!(blocked)
         @test blocked.state === Stopped

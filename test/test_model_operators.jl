@@ -476,6 +476,25 @@ end
     end
 end
 
+@testset "General Helmholtz pivots at the first or an interior row" begin
+    # At kx=1 the two-row matrix is [0 -1; 3 -4]. The three-row
+    # cases exercise a swap with a second superdiagonal, and a zero
+    # second pivot after the first elimination, respectively.
+    for T in (Float32, Float64), (a, b) in ((T[1, 1], T[-4, -4]),
+                                             (T[1, 1, 1], T[-4, -4, -4]),
+                                             (T[2, 1, 1], T[0, -7, 0]))
+        nz = length(b)
+        grid = RectilinearGrid(T; size=(8, 8, nz), extent=(2π, 2π, nz))
+        model = QGYBJModel(; grid, verbose=false)
+        expected = zeros(Complex{T}, nz, 8, 8)
+        expected[:, 2, 1] .= (1:nz) .* (1 + 2im)
+        bc = zeros(Complex{T}, 8, 8)
+        rhs = helmholtz_rhs(expected, grid, a, b, 1, bc, bc)
+        invert_helmholtz!(rhs, rhs, model; a, b)
+        @test rhs ≈ expected
+    end
+end
+
 @testset "General Helmholtz pivots nonsingular columns" begin
     # The first two systems have zero or nearly zero first pivots. Drift
     # can do the same at positive shift. The final system loses its second
@@ -558,7 +577,8 @@ end
             finalize_model!(model)
         end
     end
-    @test invert_at_height(1_000_000) == invert_at_height(0)
+    # Float32 still resolves the centres here, but their spacing rounds away from dz.
+    @test invert_at_height(500_000) == invert_at_height(0)
 end
 
 """Average values on the faces above each level onto cell centres (w = 0 below)."""

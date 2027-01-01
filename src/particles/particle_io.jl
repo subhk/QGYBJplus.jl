@@ -37,7 +37,21 @@ export write_particle_trajectories, read_particle_trajectories,
        should_save_particles, save_particle_positions!,
        finalize_particle_output!
 
-"""Host copies of the particle IDs, positions, and horizontal velocities."""
+"""
+Positions along a periodic direction without the wrapping into the domain:
+`position + wraps * period`, the continuous trajectory. A wrap count of
+another length (a state not yet advected) counts as zero.
+"""
+function _unwrapped(position::AbstractVector, wraps, period)
+    counts = Array(wraps)
+    length(counts) == length(position) || return copy(position)
+    return position .+ counts .* period
+end
+
+"""
+Host copies of the particle IDs, positions (wrapped into the domain, and
+unwrapped), and horizontal velocities.
+"""
 function _particle_snapshot(tracker::ParticleTracker)
     particles = tracker.particles
     return (

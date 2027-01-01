@@ -676,21 +676,17 @@ end
     if keep_wave || keep_flow
         opposite_i = i == 1 ? 1 : length(kx) - i + 2
         opposite_j = j == 1 ? 1 : length(ky) - j + 2
-        @inbounds begin
-            kₓ, kᵧ = kx[i], ky[j]
-            opposite_kx, opposite_ky = kx[opposite_i], ky[opposite_j]
-            kh² = kₓ^2 + kᵧ^2
-        end
+        @inbounds kh² = kx[i]^2 + ky[j]^2
+        # Flow velocities use first derivatives with zero Nyquist weights.
+        # Wave energies still use the full horizontal wavenumber.
+        flow_kh² = _real_derivative_wavenumber(kx, i)^2 +
+                   _real_derivative_wavenumber(ky, j)^2
         for k in 1:nz
             @inbounds if keep_flow
-                # Geostrophic u and v take the real part after the inverse
-                # FFT. In Fourier space this averages each derivative with
-                # its conjugate partner, canceling a real mode's derivative
-                # along an even grid's Nyquist axis.
+                # Average conjugate partners to recover the spectrum of real(ψ).
                 ψ = psi[k, i, j]
                 partner = conj(psi[k, opposite_i, opposite_j])
-                mean_flow_KE += (abs2(kₓ * ψ - opposite_kx * partner) +
-                                 abs2(kᵧ * ψ - opposite_ky * partner)) / 4
+                mean_flow_KE += flow_kh² * abs2(ψ / 2 + partner / 2)
 
                 if k < nz
                     Δψ = psi[k + 1, i, j] - ψ
